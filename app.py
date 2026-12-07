@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 import os
 import re
 from dataclasses import replace
@@ -236,6 +237,38 @@ def fmt(value: float | None, suffix: str = "") -> str:
         divisor, unit = magnitude_scale([value])
         return f"{value / divisor:,.2f}{unit}"
     return f"{value:,.2f}{suffix}"
+
+
+def positive_number(value: float | None) -> float | None:
+    if value is None or pd.isna(value) or not math.isfinite(value) or value <= 0:
+        return None
+    return float(value)
+
+
+@st.dialog("輸入估值條件")
+def show_valuation_inputs(name, ticker, currency, automatic_price, automatic_pe, fair_pe):
+    key = f"valuation_inputs_{ticker}"
+    saved_price, saved_pe = st.session_state.get(key, (None, None))
+    price_label = f"股價（{currency}）" if currency else "股價"
+    st.markdown(f"**{name}（{ticker}）**")
+    st.caption(f"自動取得的股價 {fmt(automatic_price)}，目前本益比 {fmt(automatic_pe, ' 倍')}。合理本益比基準 {fair_pe:.2f} 倍，可在側欄調整。")
+    with st.form("manual_valuation_form"):
+        price = st.number_input(price_label, min_value=0.0, value=saved_price,
+                                placeholder="留空使用自動股價", format="%.4f")
+        pe = st.number_input("目前本益比（倍）", min_value=0.0, value=saved_pe,
+                             placeholder="留空使用自動本益比", format="%.2f")
+        submitted = st.form_submit_button("套用並重新計算", type="primary")
+    if submitted:
+        effective_price = automatic_price if price is None else price
+        effective_pe = automatic_pe if pe is None else pe
+        if evaluate_valuation(effective_price, effective_pe, fair_pe)["合理股價"] is None:
+            st.error("請確認股價和目前本益比都有有效的正數。系統有自動資料的欄位可留空。")
+        else:
+            if price is None and pe is None:
+                st.session_state.pop(key, None)
+            else:
+                st.session_state[key] = (price, pe)
+            st.rerun()
 
 
 def magnitude_scale(values, base_unit: str = "") -> tuple[float, str]:
@@ -1014,7 +1047,14 @@ if "新聞抓取失敗類別" not in sentiment:
     importlib.reload(analyzer)
     cached_sentiment.clear()
     sentiment = cached_sentiment(name, ticker)
-valuation = evaluate_valuation(sentiment["現價"], df["本益比"].iloc[0], fair_pe)
+automatic_price = positive_number(sentiment["現價"])
+automatic_pe = positive_number(df["本益比"].iloc[0])
+valuation_key = f"valuation_inputs_{ticker}"
+manual_price, manual_pe = st.session_state.get(valuation_key, (None, None))
+valuation_price = manual_price if manual_price is not None else automatic_price
+valuation_pe = manual_pe if manual_pe is not None else automatic_pe
+valuation = evaluate_valuation(valuation_price, valuation_pe, fair_pe)
+valuation_price_label = "手動估值股價" if manual_price is not None else "現價"
 price_volume = cached_price_volume(ticker, timeframe)
 if "swing" not in price_volume:
     # Streamlit 可能仍持有修改前的模組或快取，重新載入後再取一次。
@@ -1058,7 +1098,8 @@ if section == "財報分析":
         table_data["新聞情緒分"] = sentiment["新聞情緒分"]
         table_data["市場資金分"] = sentiment["資金分"]
         table_data["綜合情緒分"] = sentiment["綜合情緒分"]
-        table_data["現價"] = sentiment["現價"]
+        table_data["現價"] = valuation_price
+        table_data["本益比"] = valuation_pe
         table_data["估算合理價"] = valuation["合理股價"]
         table_data["估值偏離(%)"] = valuation["估值偏離度(%)"]
         table_data["高低估狀態"] = valuation["高低估狀態"]
@@ -1076,12 +1117,12 @@ if section == "財報分析":
                 "單季營收(億)": st.column_config.NumberColumn(money_label("單季營收", revenue_unit, financial_currency), format="%.2f"),
                 "毛利率(%)": st.column_config.NumberColumn("毛利率(%)", help=TOOLTIPS["gross"], format="%.2f%%"),
                 "營業利益率(%)": st.column_config.NumberColumn("營業利益率(%)", help=TOOLTIPS["operating"], format="%.2f%%"),
-                "本益比": st.column_config.NumberColumn("本益比", help=TOOLTIPS["pe"], format="%.2f 倍"),
+                "本益比": st.column_config.NumberColumn("手動本益比" if manual_pe is not None else "本益比", help=TOOLTIPS["pe"], format="%.2f 倍"),
                 "殖利率(%)": st.column_config.NumberColumn("殖利率(%)", help=TOOLTIPS["yield"], format="%.2f%%"),
                 "新聞情緒分": st.column_config.NumberColumn("新聞情緒分", help=TOOLTIPS["news"], format="%.1f／100"),
                 "市場資金分": st.column_config.NumberColumn("市場資金分", help=TOOLTIPS["flow"], format="%.1f／100"),
                 "綜合情緒分": st.column_config.NumberColumn("綜合情緒分", help=TOOLTIPS["sentiment"], format="%.1f／100"),
-                "現價": st.column_config.NumberColumn(money_label("現價", price_unit, market_currency), help="Yahoo Finance 最新可得的調整後收盤價。", format="%.2f"),
+                "現價": st.column_config.NumberColumn(money_label(valuation_price_label, price_unit, market_currency), help="估值使用的股價，預設採用 Yahoo Finance 最新可得的調整後收盤價。", format="%.2f"),
                 "估算合理價": st.column_config.NumberColumn(money_label("估算合理價", fair_unit, market_currency), help=TOOLTIPS["valuation"], format="%.2f"),
                 "估值偏離(%)": st.column_config.NumberColumn("估值偏離(%)", help=TOOLTIPS["valuation"], format="%.2f%%"),
                 "高低估狀態": st.column_config.TextColumn("高低估狀態", help=TOOLTIPS["valuation"]),
@@ -1146,26 +1187,36 @@ if section == "個股總覽":
     elif sentiment["綜合情緒分"] is None or valuation["合理股價"] is None or price_volume["vol_ratio"] is None:
         st.button("重新取得資料", on_click=refresh_stock_data, args=(name, ticker, timeframe))
     st.caption(action["ratio_reason"])
-    st.caption("採用最新可得的調整後收盤價及目前本益比估算；估值不隨所選財報年份或季度改變。合理本益比是可調整的假設。")
+    if valuation["合理股價"] is None or valuation_key in st.session_state:
+        if st.button("輸入估值條件"):
+            show_valuation_inputs(name, ticker, market_currency, automatic_price, automatic_pe, fair_pe)
+    if valuation_key in st.session_state:
+        st.caption(f"已套用手動估值條件。本次使用股價 {fmt(valuation_price)}（{market_currency or '幣別未提供'}）、目前本益比 {fmt(valuation_pe, ' 倍')}。")
+        if st.button("恢復自動估值"):
+            del st.session_state[valuation_key]
+            st.rerun()
+    else:
+        st.caption("預設採用最新可得的調整後收盤價及目前本益比估算。合理本益比基準可在側欄調整。")
     price_col, fair_col, deviation_col = st.columns(3)
-    money_card(price_col, "目前股價", fmt(sentiment["現價"]), market_currency)
+    money_card(price_col, valuation_price_label if manual_price is not None else "目前股價", fmt(valuation_price), market_currency)
     money_card(fair_col, "估算合理價", fmt(valuation["合理股價"]), market_currency)
     deviation_col.metric("高/低估幅度（%）", fmt(valuation["估值偏離度(%)"], "%"), help=TOOLTIPS["valuation"])
     st.write(valuation["高低估狀態"])
     if valuation["合理股價"] is not None:
         comparison = pd.DataFrame({
-            "項目": ["現價", "合理價"],
-            "價格": [sentiment["現價"], valuation["合理股價"]],
+            "項目": [valuation_price_label, "合理價"],
+            "價格": [valuation_price, valuation["合理股價"]],
         })
         comparison_unit = scale_column(comparison, "價格")
         valuation_fig = px.bar(comparison, x="價格", y="項目", color="項目", orientation="h",
-                               text_auto=".2f", color_discrete_map={"現價": "#00D4AA", "合理價": "#6795E5"},
-                               title="現價 vs. 合理價")
+                               text_auto=".2f", color_discrete_map={valuation_price_label: "#00D4AA", "合理價": "#6795E5"},
+                               title=f"{valuation_price_label} vs. 合理價")
         valuation_fig.update_layout(template="plotly_dark", showlegend=False, yaxis_title=None,
                                     xaxis_title=money_label("價格", comparison_unit, market_currency))
         st.plotly_chart(valuation_fig, use_container_width=True)
     else:
-        st.info("缺少有效現價或正數本益比，暫時無法估算合理價。")
+        missing_valuation = [label for label, value in (("股價", valuation_price), ("目前本益比", valuation_pe)) if value is None]
+        st.info(f"缺少{'、'.join(missing_valuation)}，請補填估值條件。" if missing_valuation else "目前輸入的股價或本益比無法估算合理價，請核對數值。")
 
 
 if section in ("個股總覽", "量價診斷"):
