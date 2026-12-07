@@ -64,6 +64,17 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 .st-key-app_modes [data-testid="stHorizontalBlock"] { gap: 0.25rem; flex-wrap: nowrap; }
 .st-key-app_modes button { font-size: 0.8rem; min-height: 1.8rem; padding: 0.15rem 0.2rem; }
 .st-key-app_modes button p { font-size: 0.8rem; }
+.st-key-event_search { max-width: 44rem; margin: 1.25rem auto 1.5rem; }
+.st-key-event_search [data-testid="stForm"] { padding: 0; }
+.st-key-event_search [data-testid="stHorizontalBlock"] {
+  flex-wrap: nowrap; gap: 0.5rem; padding: 0.25rem 0.4rem 0.25rem 0.8rem;
+  border: 1px solid #41515d; border-radius: 2rem; background: #19232f;
+}
+.st-key-event_search [data-testid="stHorizontalBlock"]:focus-within { border-color: #00d4aa; }
+.st-key-event_search [data-testid="stColumn"]:first-child { flex: 1 1 0; min-width: 0; }
+.st-key-event_search [data-testid="stColumn"]:last-child { flex: 0 0 6rem; width: 6rem; min-width: 0; }
+.st-key-event_search [data-testid="stTextInputRootElement"] { background: transparent; border: none; }
+.st-key-event_search button { border-radius: 2rem; white-space: nowrap; }
 @media (max-width: 640px) { .st-key-open_glossary { right: 4rem; } }
 
 </style>""", unsafe_allow_html=True)
@@ -299,11 +310,6 @@ def cached_industry_universe(field, category, region, offset, size):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def cached_resolve_study_company(term, aliases):
-    return event_study.resolve_company(term, aliases)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
 def cached_study_earnings(ticker, timezone, market_close):
     return event_study.earnings_events(ticker, timezone, market_close)
 
@@ -418,151 +424,128 @@ def run_event_study(query):
     )
 
 
-def gemini_api_key(manual_key: str) -> str | None:
+def configured_gemini_api_key() -> str | None:
     try:
         secret_key = st.secrets.get("GEMINI_API_KEY")
     except StreamlitSecretNotFoundError:
         secret_key = None
-    for candidate in (secret_key, os.getenv("GEMINI_API_KEY"), manual_key):
+    for candidate in (secret_key, os.getenv("GEMINI_API_KEY")):
         if isinstance(candidate, str) and candidate.strip():
             return candidate.strip()
     return None
 
 
-def show_event_study():
-    import re
+def study_universe_from_intent(intent):
+    category = intent["universe_category"]
+    if not category:
+        return (), None
+    options = yf.EquityQuery("eq", ["sector", "Technology"]).valid_values
+    industries = set().union(*options["industry"].values())
+    categories = {name.casefold(): ("sector", name) for name in options["sector"]}
+    categories.update({name.casefold(): ("industry", name) for name in industries})
+    categories.update({name: ("sector", value) for name, value in COMPANY_SECTORS.items()})
+    match = categories.get(category.strip().casefold())
+    if match is None:
+        raise ValueError(f"找不到「{category}」這個產業分類，可以改用更明確的產業名稱。")
+    field, category = match
+    region = (intent["universe_region"] or "").strip().lower()
+    if region and region not in options["region"]:
+        raise ValueError("找不到該股票市場，請在問句裡指定國家或地區。")
+    page, size = intent["universe_page"], intent["universe_size"]
+    if not 1 <= page <= 1000 or not 1 <= size <= 50:
+        raise ValueError("請選擇第 1～1000 頁，每頁可比較 1～50 檔股票。")
+    response = cached_industry_universe(field, category, region, (page - 1) * size, size)
+    quotes = {q["symbol"]: q.get("longName") or q.get("shortName") or q["symbol"]
+              for q in response.get("quotes", []) if q.get("symbol") and q.get("quoteType") == "EQUITY"}
+    if not quotes:
+        raise ValueError("這個市場與產業範圍沒有找到可研究的股票。")
+    return tuple(quotes), (category, region, page, response.get("total"), quotes)
 
+
+def show_event_study():
     st.title("事件研究")
     if st.button("📖", help="開啟金融名詞小百科", key="open_glossary"):
         show_glossary()
-    scope = st.radio("研究範圍", ("指定股票", "全球產業"), horizontal=True)
-    is_industry = scope == "全球產業"
+    api_key = configured_gemini_api_key()
+    if api_key is None:
+        with st.sidebar.expander("語意解析設定"):
+            api_key = st.text_input("Gemini API Key（備用）", type="password", key="event_gemini_api_key",
+                                    help="此環境尚未讀到 Gemini 金鑰，可在此輸入。").strip() or None
     today = pd.Timestamp.now(tz="Asia/Taipei").date()
-    feedback_key = f"event_feedback_{scope}"
-    diagnostics_key = f"event_gemini_diagnostics_{scope}"
-    manual_dates_key = f"event_manual_dates_{scope}"
-    with st.sidebar.expander("語意解析設定"):
-        manual_key = st.text_input("Gemini API Key（備用）", type="password", key="event_gemini_api_key",
-                                   help="優先採用 Streamlit Secrets，其次讀取環境變數，最後使用此欄。")
-    api_key = gemini_api_key(manual_key)
-    st.caption("自然語言問句會送交 Google Gemini 解析。手動日期回測可直接查行情。")
-    if is_industry:
-        options = yf.EquityQuery("eq", ["sector", "Technology"]).valid_values
-        labels = {english: chinese for chinese, english in COMPANY_SECTORS.items()}
-        sectors = sorted(options["sector"])
-        sector = st.selectbox("產業大類", sectors, format_func=lambda value: labels.get(value, value))
-    with st.form(f"event_study_form_{scope}"):
-        if is_industry:
-            industry = st.selectbox("細分產業", ["", *sorted(options["industry"][sector])],
-                                    format_func=lambda value: value or "此大類全部產業")
-            region = st.selectbox(
-                "市場", ["", *sorted(options["region"])],
-                format_func=lambda value: event_study.REGION_LABELS.get(value, value.upper()) if value else "全球",
-            )
-            page_col, size_col = st.columns(2)
-            page = page_col.number_input("公司清單頁碼", min_value=1, value=1, step=1)
-            size = size_col.selectbox("每頁研究公司數", (10, 25, 50))
-            company_terms = ""
-            default_question = "Fed最近6次降息後，1、5、20個交易日的表現如何？"
-        else:
-            company_terms = st.text_input(
-                "指定公司名稱或交易代號（選填）", placeholder="Toyota、NVDA、0700.HK",
-                help="多家公司用逗號或頓號分開。填寫此欄後，以這裡選定的股票執行研究。",
-            )
-            default_question = event_study.EXAMPLE_QUESTION
-        question = st.text_input("你想研究什麼？", value=default_question, max_chars=500)
-        st.caption("例如「Fed 降一碼後，輝達通常怎麼走？」或「2025/01/16 台積電法說會後表現如何？」")
-        submitted = st.form_submit_button("執行研究", type="primary")
-    if submitted:
-        st.session_state.pop("event_study_result", None)
-        st.session_state.pop(feedback_key, None)
-        st.session_state.pop(diagnostics_key, None)
-        try:
-            typed_dates = event_query.explicit_dates(question)
-            if typed_dates and not st.session_state.get(manual_dates_key):
-                st.session_state[manual_dates_key] = "\n".join(day.isoformat() for day in typed_dates)
-            names = {**DEFAULT_TICKERS, **event_study.GLOBAL_ALIASES}
-            universe = None
-            selected_tickers = ()
-            if is_industry:
-                field, category = ("industry", industry) if industry else ("sector", sector)
-                offset = (page - 1) * size
-                with st.spinner("正在搜尋符合產業與市場的公司…"):
-                    response = cached_industry_universe(field, category, region, offset, size)
-                quotes = {q["symbol"]: q.get("longName") or q.get("shortName") or q["symbol"]
-                          for q in response.get("quotes", []) if q.get("symbol") and q.get("quoteType") == "EQUITY"}
-                if not quotes:
-                    raise ValueError("這一頁沒有可研究的股票。請切回第一頁或調整市場。")
-                selected_tickers = tuple(quotes)
-                universe = (category, region, page, response.get("total"), quotes)
-            elif company_terms.strip():
-                terms = list(dict.fromkeys(part.strip() for part in re.split(r"[,，、;；\n]", company_terms) if part.strip()))
-                if len(terms) > 50:
-                    raise ValueError("單次最多研究 50 檔，請分批查詢。")
-                with st.spinner("正在搜尋指定公司…"):
-                    aliases = {name.upper(): code for name, code in names.items()}
-                    selected_tickers = tuple(cached_resolve_study_company(term, aliases) for term in terms)
-            with st.spinner("正在理解問句…"):
-                intent, model, diagnostics = event_query.request_intent(question, selected_tickers, api_key)
-                if diagnostics:
-                    st.session_state[diagnostics_key] = model, diagnostics
-                query = event_query.validate_intent(intent, question, selected_tickers, today)
-            with st.spinner("正在核對事件日期並計算報酬…"):
-                result = run_event_study(query)
-            st.session_state.event_study_result = scope, query, result, universe
-            if result[0].empty:
-                st.session_state[feedback_key] = (
-                    "找到候選事件，但行情不足以覆蓋完整窗口。可查看下方排除原因。"
-                    if not result[1].empty else "目前找不到符合這組條件的歷史事件紀錄。"
-                )
-        except event_query.GeminiRequestError as error:
-            st.session_state[feedback_key] = str(error)
-            st.session_state[diagnostics_key] = None, error.details
-        except ValueError as error:
-            st.session_state[feedback_key] = str(error)
-        except Exception:
-            st.session_state[feedback_key] = "目前無法核對歷史事件或取得行情。可改用手動日期回測。"
-
-    with st.expander("手動輸入事件日期（YYYY-MM-DD）", expanded=bool(st.session_state.get(feedback_key))):
-        with st.form(f"manual_event_form_{scope}"):
-            manual_tickers = st.text_input("股票交易代號", placeholder="2330.TW、AAPL")
-            manual_dates = st.text_area("事件日期", placeholder="2025-01-16\n2025-04-17", key=manual_dates_key)
-            manual_after_hours = st.checkbox("事件於各股票的當地市場盤後發生", value=True)
-            manual_submitted = st.form_submit_button("執行手動回測")
-        if manual_submitted:
-            st.session_state.pop("event_study_result", None)
-            st.session_state.pop(feedback_key, None)
-            st.session_state.pop(diagnostics_key, None)
+    with st.container(key="event_search"):
+        with st.form("event_search_form", border=False, enter_to_submit=True):
+            search_col, button_col = st.columns([5, 1], vertical_alignment="center")
+            question = search_col.text_input(
+                "搜尋公司、產業或事件", placeholder="搜尋公司、產業或事件",
+                label_visibility="collapsed", max_chars=500, key="event_search_query",
+            ).strip()
+            with button_col:
+                submitted = st.form_submit_button("搜尋", icon=":material/search:", width="stretch")
+    if submitted and question:
+        previous_intent, previous_dates = st.session_state.get("event_chat_context", (None, ()))
+        turn = {"diagnostics": (), "model": None, "result": None}
+        with st.spinner("正在查詢事件與歷史行情…"):
             try:
-                symbols = tuple(re.split(r"[,，、;；\s]+", manual_tickers.strip()))
-                query = event_query.manual_query(symbols, manual_dates, manual_after_hours, today)
-                with st.spinner("正在讀取指定日期的行情…"):
-                    result = run_event_study(query)
-                st.session_state.event_study_result = scope, query, result, None
+                query = event_query.direct_date_query(question, today)
+                universe = None
+                if query is None:
+                    intent, model, diagnostics = event_query.request_intent(question, api_key, previous_intent)
+                    turn.update(model=model, diagnostics=diagnostics)
+                    tickers = ()
+                    if intent["confidence"] in {"high", "medium"} and not (
+                        intent["clarification_needed"] or intent["unsupported_conditions"]
+                    ):
+                        tickers, universe = study_universe_from_intent(intent)
+                    query = event_query.validate_intent(intent, question, tickers, today, previous_dates)
+                    st.session_state.event_chat_context = intent, query.custom_dates
+                else:
+                    est_start, est_end = query.est_window
+                    evt_start, evt_end = query.evt_window
+                    st.session_state.event_chat_context = ({
+                        "target_ticker": query.tickers[0], "additional_tickers": query.tickers[1:],
+                        "event_category": query.event_type, "after_hours": query.after_hours,
+                        "inferred_event_dates": [day.isoformat() for day in query.custom_dates],
+                        "horizons": query.horizons, "sample_limit": query.sample_limit,
+                        "est_start": est_start, "est_end": est_end, "evt_start": evt_start, "evt_end": evt_end,
+                    }, query.custom_dates)
+                result = run_event_study(query)
+                turn["result"] = query, result, universe
                 if result[0].empty:
-                    st.session_state[feedback_key] = "指定日期缺少完整回測窗口所需的行情，請確認代號或改用其他日期。"
+                    turn["message"] = (
+                        "找到候選事件，但行情不足以覆蓋完整窗口。可查看下方排除原因。"
+                        if not result[1].empty else "目前找不到符合這個問題的歷史事件紀錄。"
+                    )
+            except event_query.GeminiRequestError as error:
+                turn.update(message=str(error), diagnostics=error.details)
             except ValueError as error:
-                st.session_state[feedback_key] = str(error)
+                turn["message"] = str(error)
             except Exception:
-                st.session_state[feedback_key] = "目前無法取得指定標的的歷史行情，請稍後再試。"
+                turn["message"] = "目前無法核對歷史事件或取得行情，請稍後再試。"
+            st.session_state.event_chat_turn = turn
+    if submitted and not question:
+        st.warning("請先輸入要研究的問題。")
+    if turn := st.session_state.get("event_chat_turn"):
+        show_study_answer(turn, today)
+    else:
+        st.caption("例如「Fed 降息後，日本半導體股 5 個交易日的表現」或「台積電 2025-01-16 盤後」。")
 
-    feedback = st.session_state.get(feedback_key)
-    if feedback:
-        st.warning(feedback)
-        st.markdown("目前未取得可回測的歷史事件。可在上方輸入已知日期，或參考以下問法。")
-        for category, example in event_query.EVENT_EXAMPLES.items():
-            st.markdown(f"- **{category}**　{example}")
-    if diagnostic_result := st.session_state.get(diagnostics_key):
-        model, diagnostics = diagnostic_result
+
+def show_study_answer(turn, today):
+    if message := turn.get("message"):
+        st.warning(message)
+        st.caption("可補充股票、產業或事件日期再問一次。已知日期可直接輸入「2330.TW 2025-01-16 盤後」。")
+        with st.expander("支援的事件與問法"):
+            for category, example in event_query.EVENT_EXAMPLES.items():
+                st.markdown(f"- **{category}**　{example}")
+    if turn["diagnostics"]:
         with st.expander("查看詳細 API 錯誤訊息"):
-            if model:
-                st.caption(f"已由備援模型 {model} 完成語意解析。")
-            for detail in diagnostics:
+            if turn["model"]:
+                st.caption(f"已由備援模型 {turn['model']} 完成語意解析。")
+            for detail in turn["diagnostics"]:
                 st.code(detail, language="text")
-    study_result = st.session_state.get("event_study_result")
-    if study_result is None or len(study_result) != 4 or study_result[0] != scope:
+    if turn["result"] is None:
         return
-    _, query, (frame, excluded, missing, event_window), universe = study_result
+    query, (frame, excluded, missing, event_window), universe = turn["result"]
     if universe:
         category, region, page, total, quotes = universe
         market = event_study.REGION_LABELS.get(region, region.upper()) if region else "全球"
@@ -573,6 +556,34 @@ def show_event_study():
             st.dataframe(pd.DataFrame(quotes.items(), columns=["代號", "公司"]), hide_index=True)
     else:
         st.subheader(f"{query.event_type} · {'、'.join(query.tickers)}")
+    if not frame.empty:
+        post_event = frame.loc[frame["相對交易日"].ge(0)].sort_values("相對交易日").copy()
+        group_keys = [post_event["代號"], post_event["有效事件日 (t=0)"]]
+        column_names = {"個股日報酬 (%)": "個股累計 (%)", "市場日報酬 (%)": "大盤累計 (%)"}
+        for daily, cumulative in column_names.items():
+            post_event[cumulative] = ((1 + post_event[daily] / 100).groupby(group_keys).cumprod() - 1) * 100
+        post_event["事件日後 CAR (%)"] = post_event["AR (%)"].groupby(group_keys).cumsum()
+        ends = post_event.loc[post_event["相對交易日"].isin([n - 1 for n in query.horizons])]
+        ends = ends.assign(觀察交易日=ends["相對交易日"] + 1)
+        answer = ends.groupby("觀察交易日").agg(
+            樣本數=("代號", "size"),
+            個股平均累計=("個股累計 (%)", "mean"),
+            大盤平均累計=("大盤累計 (%)", "mean"),
+            平均累計異常報酬=("事件日後 CAR (%)", "mean"),
+            異常報酬為正比例=("事件日後 CAR (%)", lambda values: values.gt(0).mean() * 100),
+        )
+        for day, row in answer.iterrows():
+            st.write(
+                f"**第 {day} 個交易日**｜{int(row['樣本數'])} 個樣本的個股平均累計報酬 "
+                f"**{row['個股平均累計']:+.2f}%**，同期大盤平均 {row['大盤平均累計']:+.2f}%。"
+                f"平均累計異常報酬 {row['平均累計異常報酬']:+.2f}%，其中 {row['異常報酬為正比例']:.0f}% 為正。"
+            )
+        if frame["代號"].nunique() > 1:
+            by_ticker = ends.groupby(["觀察交易日", "代號"])[
+                ["個股累計 (%)", "大盤累計 (%)", "事件日後 CAR (%)"]
+            ].mean().reset_index().sort_values(["觀察交易日", "事件日後 CAR (%)"], ascending=[True, False])
+            st.dataframe(by_ticker, hide_index=True)
+
     est_start, est_end = query.est_window
     evt_start, evt_end = event_window
     st.caption(
@@ -598,16 +609,10 @@ def show_event_study():
         with st.expander(f"查看排除的 {len(excluded)} 筆事件"):
             st.dataframe(excluded, hide_index=True, column_config={"事件來源": source_column})
 
-    study_frame = frame
-    if not frame.empty and frame["代號"].nunique() > 1:
-        selection = st.selectbox("統計對象", [None, *sorted(frame["代號"].unique())],
-                                 format_func=lambda value: value or "全部標的合計")
-        if selection is not None:
-            study_frame = frame.loc[frame["代號"].eq(selection)]
-    summary = event_study.summarize_returns(study_frame, event_window)
+    summary = event_study.summarize_returns(frame, event_window)
     if summary["N"].lt(2).any():
         st.warning("有效事件數 N < 2 時，t 值與 p 值留空。")
-    if not study_frame.empty and (
+    if not frame.empty and (
         summary["N"].ge(2) & (summary["t_AAR"].isna() | summary["t_CAAR"].isna())
     ).any():
         st.info("樣本報酬沒有變異時，對應的 t 值與 p 值留空。")
@@ -616,7 +621,7 @@ def show_event_study():
         "N 計算股票－事件樣本，兩種勝率分別以 AR > 0 與 CAR > 0 計算。"
         "雙尾 t 檢定使用樣本標準差；同日或重疊事件可能相關，p 值未做群聚或多重比較校正。"
     )
-    if not study_frame.empty:
+    if not frame.empty:
         figure = px.line(summary, x="相對交易日", y=["AAR (%)", "CAAR (%)"], markers=True,
                          labels={"value": "異常報酬 (%)", "variable": "指標"})
         figure.add_vline(x=0, line_dash="dot")
@@ -625,20 +630,10 @@ def show_event_study():
         name: st.column_config.NumberColumn(name, format="%.4g" if name.startswith("p_") else "%.3f")
         for name in summary if name not in {"相對交易日", "N"}
     }
-    st.dataframe(summary, hide_index=True, column_config=stat_formats)
-    if study_frame.empty:
-        st.info("沒有完整覆蓋估計窗與事件窗的樣本，請查看排除原因或調整查詢範圍。")
-        return
-    offsets = tuple(range(evt_start, evt_end + 1))
-    requested_offsets = {n - 1: n for n in query.horizons}
-    selected_day = st.selectbox(
-        "事件明細的相對交易日", offsets, index=offsets.index(min(requested_offsets)),
-        format_func=lambda day: f"t={day:+d}（第 {requested_offsets[day]} 個觀察交易日）"
-        if day in requested_offsets else f"t={day:+d}",
-    )
-    st.dataframe(study_frame.loc[study_frame["相對交易日"].eq(selected_day)], hide_index=True, column_config={
-        "事件來源": source_column,
-    })
+    with st.expander("統計與逐筆事件明細"):
+        st.dataframe(summary, hide_index=True, column_config=stat_formats)
+        if not frame.empty:
+            st.dataframe(ends, hide_index=True, column_config={"事件來源": source_column})
 
 
 with st.sidebar:

@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time
 from numbers import Real
 import re
-import unicodedata
 
 import numpy as np
 import pandas as pd
@@ -37,7 +36,8 @@ REGION_LABELS = dict(zip(
     "阿聯 阿根廷 奧地利 澳洲 比利時 巴西 加拿大 瑞士 智利 中國 哥倫比亞 捷克 德國 丹麥 愛沙尼亞 埃及 西班牙 芬蘭 法國 英國 希臘 香港 匈牙利 印尼 愛爾蘭 以色列 印度 冰島 義大利 日本 南韓 科威特 斯里蘭卡 立陶宛 拉脫維亞 墨西哥 馬來西亞 荷蘭 挪威 紐西蘭 秘魯 菲律賓 巴基斯坦 波蘭 葡萄牙 卡達 羅馬尼亞 俄羅斯 沙烏地阿拉伯 瑞典 新加坡 蘇利南 泰國 土耳其 台灣 美國 委內瑞拉 越南 南非".split(),
 ))
 GLOBAL_ALIASES = {
-    "TSMC": "2330.TW", "輝達": "NVDA", "英偉達": "NVDA", "蘋果": "AAPL",
+    "TSMC": "2330.TW", "台積電": "2330.TW", "聯發科": "2454.TW", "廣達": "2382.TW",
+    "輝達": "NVDA", "英偉達": "NVDA", "蘋果": "AAPL",
     "微軟": "MSFT", "特斯拉": "TSLA", "亞馬遜": "AMZN", "谷歌": "GOOGL",
     "騰訊": "0700.HK", "阿里巴巴": "9988.HK", "豐田": "7203.T",
     "三星電子": "005930.KS", "艾司摩爾": "ASML.AS",
@@ -60,7 +60,6 @@ FED_CHANGES = (
     ("2022-12-15", 50), ("2022-11-03", 75), ("2022-09-22", 75), ("2022-07-28", 75),
     ("2022-06-16", 75), ("2022-05-05", 50), ("2022-03-17", 25),
 )
-EXAMPLE_QUESTION = "台積電最近10次法說會後，1、5、20個交易日的表現有沒有跑贏大盤？"
 YAHOO_SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9-]{0,15}(?:\.[A-Z][A-Z0-9]{0,5})?")
 ESTIMATION_WINDOW = (-120, -11)
 EVENT_WINDOW = (-5, 10)
@@ -166,21 +165,6 @@ def industry_universe(field: str, category: str, region: str, offset: int, size:
         clauses.append(yf.EquityQuery("eq", ["region", region]))
     query = yf.EquityQuery("and", clauses) if len(clauses) > 1 else clauses[0]
     return yf.screen(query, offset=offset, size=size, sortField="intradaymarketcap", sortAsc=False)
-
-
-def resolve_company(term: str, aliases: dict[str, str]) -> str:
-    name = unicodedata.normalize("NFKC", term.strip()).upper()
-    if name in aliases:
-        return aliases[name]
-    if YAHOO_SYMBOL.fullmatch(name) and "." in name:
-        return name
-    quotes = yf.Search(term, max_results=8, news_count=0, timeout=8).quotes
-    equities = [quote["symbol"] for quote in quotes if quote.get("symbol") and quote.get("quoteType") == "EQUITY"]
-    if name in equities:
-        return name
-    if equities:
-        return equities[0]
-    raise ValueError(f"找不到「{term}」對應的股票，請確認名稱或交易代號。")
 
 
 def corporate_action_events(ticker: str, history: pd.DataFrame, kind: str | None) -> list[Event]:
