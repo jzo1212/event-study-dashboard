@@ -58,9 +58,6 @@ st.markdown("""<style>
 .st-key-diagnosis_header [data-testid="stSelectbox"] { max-width: 5rem; }
 .block-container { padding-top: 2rem; max-width: 1400px; }
 h1, h2, h3 { letter-spacing: -0.02em; }
-.st-key-open_glossary { position: fixed; top: 0.35rem; right: 8rem; z-index: 999990; width: auto; }
-.st-key-open_glossary button { min-height: 2rem; padding: 0.2rem 0.45rem; border: none; background: transparent; }
-.st-key-open_glossary button:hover { background: #26343f; }
 .st-key-financial_quality_heading [data-testid="stHorizontalBlock"] {
   width: fit-content; max-width: 100%; flex-wrap: nowrap; gap: 0.35rem;
 }
@@ -86,7 +83,6 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 .st-key-event_search [data-testid="stColumn"]:last-child { flex: 0 0 6rem; width: 6rem; min-width: 0; }
 .st-key-event_search [data-testid="stTextInputRootElement"] { background: transparent; border: none; }
 .st-key-event_search button { border-radius: 2rem; white-space: nowrap; }
-@media (max-width: 640px) { .st-key-open_glossary { right: 4rem; } }
 
 </style>""", unsafe_allow_html=True)
 
@@ -484,8 +480,6 @@ def study_universe_from_intent(intent):
 
 def show_event_study():
     st.title("事件研究")
-    if st.button("📖", help="開啟金融名詞小百科", key="open_glossary"):
-        show_glossary()
     api_key = configured_gemini_api_key()
     if api_key is None:
         with st.sidebar.expander("語意解析設定"):
@@ -726,8 +720,6 @@ if st.session_state.app_mode == "事件研究":
 
 if st.session_state.app_mode == "條件選股":
     st.title("🔎 條件選股")
-    if st.button("📖", help="開啟金融名詞小百科", key="open_glossary"):
-        show_glossary()
     st.caption("搜尋 Yahoo Finance 收錄的台灣上市及上櫃公司，勾選條件後按搜尋；各條件須同時符合。")
     with st.form("screen_form"):
         selected_sectors = st.multiselect("公司類型（產業類別）", list(COMPANY_SECTORS),
@@ -919,8 +911,6 @@ if section in ("個股總覽", "量價診斷"):
     show_stock_quote_title(stock_title, ticker, market_currency)
 else:
     st.title(stock_title)
-if section != "財報分析" and st.button("📖", help="開啟金融名詞小百科", key="open_glossary"):
-    show_glossary()
 st.caption("資料來源：Yahoo Finance 與 Google News RSS；僅供研究，不構成投資建議。")
 summary_slot = st.container()
 timeframe = st.session_state.get("selected_timeframe", "日線")
