@@ -61,6 +61,17 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 .st-key-open_glossary { position: fixed; top: 0.35rem; right: 8rem; z-index: 999990; width: auto; }
 .st-key-open_glossary button { min-height: 2rem; padding: 0.2rem 0.45rem; border: none; background: transparent; }
 .st-key-open_glossary button:hover { background: #26343f; }
+.st-key-financial_quality_heading [data-testid="stHorizontalBlock"] {
+  width: fit-content; max-width: 100%; flex-wrap: nowrap; gap: 0.35rem;
+}
+.st-key-financial_quality_heading [data-testid="stColumn"]:first-child {
+  flex: 0 1 auto; width: auto; min-width: 0;
+}
+.st-key-financial_quality_heading [data-testid="stColumn"]:last-child {
+  flex: 0 0 2rem; width: 2rem; min-width: 0;
+}
+.st-key-financial_glossary button { min-height: 2rem; padding: 0.15rem 0.3rem; border: none; background: transparent; }
+.st-key-financial_glossary button:hover { background: #26343f; }
 .st-key-app_modes [data-testid="stHorizontalBlock"] { gap: 0.25rem; flex-wrap: nowrap; }
 .st-key-app_modes button { font-size: 0.8rem; min-height: 1.8rem; padding: 0.15rem 0.2rem; }
 .st-key-app_modes button p { font-size: 0.8rem; }
@@ -908,7 +919,7 @@ if section in ("個股總覽", "量價診斷"):
     show_stock_quote_title(stock_title, ticker, market_currency)
 else:
     st.title(stock_title)
-if st.button("📖", help="開啟金融名詞小百科", key="open_glossary"):
+if section != "財報分析" and st.button("📖", help="開啟金融名詞小百科", key="open_glossary"):
     show_glossary()
 st.caption("資料來源：Yahoo Finance 與 Google News RSS；僅供研究，不構成投資建議。")
 summary_slot = st.container()
@@ -970,7 +981,11 @@ if section == "個股總覽":
 if section == "財報分析":
     strategy_tab, builder_tab = st.tabs(["預設中長線策略", "自訂指標滑桿組合器"])
     with strategy_tab:
-        st.subheader(f"{selected_year} 年 {selected_period} 財務品質")
+        with st.container(key="financial_quality_heading"):
+            heading, glossary = st.columns([5, 1], vertical_alignment="bottom")
+            heading.subheader(f"{selected_year} 年 {selected_period} 財務品質")
+            if glossary.button("📖", help="開啟金融名詞小百科", key="financial_glossary"):
+                show_glossary()
         left, right = st.columns(2)
         with left:
             gross = record.get("毛利率(%)")
