@@ -95,18 +95,22 @@ def calculate_action_ratio(valuation_status, gross_margin, op_margin, sentiment_
                            truth_label, position_status="空手觀望", risk_level="穩健型") -> dict:
     """以啟發式規則計算示意比例；情緒分採用本程式的 0～100 分。"""
     missing_note = "尚未納入：個人收入、可承受損失、投資期限、其他資產、成本、流動性，以及即時委買委賣與法人籌碼。"
-    unavailable = {"potential_score": None, "potential_level": "資料不足", "buy_pct": None, "sell_pct": None,
-                   "ratio_reason": "缺少有效估值、毛利率、營益率、情緒或量價診斷，無法可靠計算比例。" + missing_note}
+    unavailable = {"potential_score": None, "potential_level": "資料不足", "buy_pct": None, "sell_pct": None}
     if position_status not in ("空手觀望", "已持有部位") or risk_level not in ("保守型", "穩健型", "積極型"):
         return {**unavailable, "ratio_reason": "持倉狀態或風險偏好無效。" + missing_note}
-    try:
-        gross, operating, sentiment = float(gross_margin), float(op_margin), float(sentiment_score)
-        if not all(math.isfinite(x) for x in (gross, operating, sentiment)) or not 0 <= sentiment <= 100:
-            return unavailable
-    except (TypeError, ValueError, OverflowError):
-        return unavailable
-    if not isinstance(valuation_status, str) or not isinstance(truth_label, str):
-        return unavailable
+    values = []
+    missing = []
+    for label, value in (("毛利率", gross_margin), ("營業利益率", op_margin), ("綜合情緒分", sentiment_score)):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            number = math.nan
+        if not math.isfinite(number) or (label == "綜合情緒分" and not 0 <= number <= 100):
+            missing.append(label)
+        values.append(number)
+    gross, operating, sentiment = values
+    valuation_status = valuation_status if isinstance(valuation_status, str) else ""
+    truth_label = truth_label if isinstance(truth_label, str) else ""
     if "低估" in valuation_status and "高估" not in valuation_status:
         value_score = 25
     elif "高估" in valuation_status and "低估" not in valuation_status:
@@ -114,7 +118,7 @@ def calculate_action_ratio(valuation_status, gross_margin, op_margin, sentiment_
     elif "合理區間" in valuation_status:
         value_score = 13
     else:
-        return unavailable
+        missing.append("有效估值")
     if "無量拉盤" in truth_label or "帶量下殺" in truth_label:
         volume_score = 0
     elif "真實買盤" in truth_label:
@@ -122,7 +126,9 @@ def calculate_action_ratio(valuation_status, gross_margin, op_margin, sentiment_
     elif any(word in truth_label for word in ("溫和緩漲", "溫和下跌", "量縮下跌", "盤整")):
         volume_score = 7.5
     else:
-        return unavailable
+        missing.append("量價診斷")
+    if missing:
+        return {**unavailable, "ratio_reason": f"缺少{'、'.join(missing)}，暫時無法計算買賣比例。" + missing_note}
     gross_score = min(20, max(0, gross / 50 * 20))
     op_score = min(15, max(0, operating / 30 * 15))
     sentiment_points = sentiment / 100 * 25

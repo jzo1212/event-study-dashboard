@@ -60,14 +60,7 @@ st.markdown("""<style>
 .st-key-diagnosis_header [data-testid="stSelectbox"] { max-width: 5rem; }
 .block-container { padding-top: 2rem; max-width: 1400px; }
 h1, h2, h3 { letter-spacing: -0.02em; }
-[data-testid="stHeadingWithActionElements"] > :target:has([aria-label="Link to heading"]) {
-  scroll-margin-top: 4rem;
-}
-[data-testid="stHeadingWithActionElements"] > :target:has([aria-label="Link to heading"]) [data-heading-text] {
-  text-decoration: underline;
-  text-decoration-color: #00D4AA;
-  text-underline-offset: 0.2em;
-}
+[data-testid="stHeaderActionElements"] a[aria-label="Link to heading"] { display: none; }
 .st-key-financial_quality_heading [data-testid="stHorizontalBlock"] {
   width: fit-content; max-width: 100%; flex-wrap: nowrap; gap: 0.35rem;
 }
@@ -138,6 +131,12 @@ def cached_price_volume(ticker: str, timeframe: str) -> dict:
 @st.cache_data(ttl=3600, show_spinner="正在計算歷史本益比…")
 def cached_historical_pe(ticker: str) -> dict:
     return analyzer.historical_fair_pe(ticker)
+
+
+def refresh_stock_data(name: str, ticker: str, timeframe: str) -> None:
+    cached_financials.clear((ticker,))
+    cached_sentiment.clear(name, ticker)
+    cached_price_volume.clear(ticker, timeframe)
 
 
 @st.cache_data(ttl=QUOTE_REFRESH_SECONDS, show_spinner=False)
@@ -987,21 +986,29 @@ if section in ("個股總覽", "量價診斷"):
 df = cached_financials((ticker,))
 if df.empty:
     st.error("目前無法取得財報資料。請確認代號（台股通常使用 .TW）或稍後重試。")
+    st.button("重新取得資料", on_click=refresh_stock_data, args=(name, ticker, timeframe))
     st.stop()
 
 years = sorted(df["年份"].unique().tolist(), reverse=True)
+period_options = ["Q1", "Q2", "Q3", "Q4", "全年平均"]
+financial_fields = {"單季營收(億)": "單季營收", "毛利率(%)": "毛利率", "營業利益率(%)": "營業利益率"}
 with st.sidebar:
     period_title_col, year_col = st.columns([3, 2], vertical_alignment="center")
     period_title_col.markdown("財報週期")
-    selected_year = year_col.selectbox("近五年年份", years, label_visibility="collapsed")
+    selected_year = year_col.selectbox("近五年年份", years, label_visibility="collapsed", key=f"financial_year_{ticker}")
+    year_rows = df.loc[df["年份"].eq(selected_year)]
+    available_periods = set(year_rows.dropna(subset=list(financial_fields), how="all")["季度"])
+    default_period = next((period for period in reversed(period_options[:-1]) if period in available_periods), "全年平均")
     selected_period = st.selectbox(
-        "財報週期", ["Q1", "Q2", "Q3", "Q4", "全年平均"], label_visibility="collapsed"
+        "財報週期", period_options, index=period_options.index(default_period), label_visibility="collapsed",
+        key=f"financial_period_{ticker}_{selected_year}",
     )
     st.divider()
     st.caption(f"目前分析：{name}（{ticker}）")
 
-selected = df[(df["年份"] == selected_year) & (df["季度"] == selected_period)]
+selected = year_rows.loc[year_rows["季度"].eq(selected_period)]
 record = selected.iloc[0] if not selected.empty else pd.Series(dtype="object")
+missing_financials = [label for field, label in financial_fields.items() if pd.isna(record.get(field))]
 sentiment = cached_sentiment(name, ticker)
 if "新聞抓取失敗類別" not in sentiment:
     importlib.reload(analyzer)
@@ -1025,6 +1032,9 @@ if section == "個股總覽":
         kpi2.metric("毛利率", fmt(record.get("毛利率(%)"), "%"), help=TOOLTIPS["gross"])
         kpi3.metric("綜合情緒", "—" if sentiment["綜合情緒分"] is None else f"{sentiment['綜合情緒分']:.1f}／100", sentiment["判讀標籤"], help=TOOLTIPS["sentiment"])
         money_card(kpi4, "公司市值", format_market_cap(market_cap, ""), market_currency)
+
+if section in ("個股總覽", "財報分析") and missing_financials:
+    st.warning(f"Yahoo Finance 的 {selected_year} 年 {selected_period} 財報缺少{'、'.join(missing_financials)}。可切換到其他期間查看。")
 
 
 if section == "財報分析":
@@ -1133,6 +1143,8 @@ if section == "個股總覽":
     sell_col.metric("建議賣出比例 (%)", fmt(action["sell_pct"], "%"))
     if action["potential_score"] is not None:
         st.progress(int(action["potential_score"]))
+    elif sentiment["綜合情緒分"] is None or valuation["合理股價"] is None or price_volume["vol_ratio"] is None:
+        st.button("重新取得資料", on_click=refresh_stock_data, args=(name, ticker, timeframe))
     st.caption(action["ratio_reason"])
     st.caption("採用最新可得的調整後收盤價及目前本益比估算；估值不隨所選財報年份或季度改變。合理本益比是可調整的假設。")
     price_col, fair_col, deviation_col = st.columns(3)
