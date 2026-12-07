@@ -6,6 +6,7 @@ numpy>=2.5.5
 pandas
 plotly
 pydantic>=2.14.4
+python-dotenv>=1.2.4
 requests
 scipy>=1.18.1
 streamlit

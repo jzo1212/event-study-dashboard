@@ -8,13 +8,14 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import sys
+from time import sleep
 from unittest.mock import patch
 
 import httpx2
 import numpy as np
 import pandas as pd
+from dotenv import load_dotenv
 from streamlit.testing.v1 import AppTest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,15 +46,10 @@ DIVIDEND_FIXTURES = {
 
 
 def load_api_key() -> str | None:
+    load_dotenv(ROOT / ".env", override=False, interpolate=False, encoding="utf-8-sig")
     for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         if value := os.getenv(name, "").strip():
             return value
-    path = ROOT / ".env"
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8-sig").splitlines():
-            match = re.fullmatch(r"\s*(?:export\s+)?(?:GEMINI_API_KEY|GOOGLE_API_KEY)\s*=\s*(.*)", line)
-            if match and (tokens := shlex.split(match[1], comments=True)) and tokens[0].strip():
-                return tokens[0].strip()
     return None
 
 
@@ -221,21 +217,45 @@ def check_case(app, case):
     return "｜".join([*n_by_ticker, *audits])
 
 
-def run_case(case, fixture_day, api_key):
+def parse_with_backoff(parse, *, case_id, retries, delay, args, kwargs):
+    for attempt in range(retries + 1):
+        try:
+            return parse(*args, **kwargs)
+        except event_query.GeminiRequestError as error:
+            retryable = [
+                (detail, match[1]) for detail in error.details
+                if (match := re.search(r"\bHTTP (429|502|503|504)\b", detail))
+            ]
+            if not retryable or attempt == retries:
+                raise
+            retry_hints = [
+                float(seconds) for detail, _ in retryable
+                for seconds in re.findall(r"retry in (\d+(?:\.\d+)?)\s*s", detail, flags=re.I)
+            ]
+            wait = min(60.0, max(8.0, delay) * (2 ** attempt))
+            wait = max(wait, min(max(retry_hints, default=0) + 1, 60.0))
+            statuses = "/".join(sorted({status for _, status in retryable}))
+            print(f"RETRY {case_id}｜Gemini HTTP {statuses}，等候 {wait:.0f} 秒後重試", flush=True)
+            sleep(wait)
+
+
+def run_case(case, fixture_day, api_key, *, retries=0, delay=4.0):
     intent = {**DEFAULT_INTENT, **case["replay"]}
     transport, count = replay_client(intent, case["question"]) if not api_key else (nullcontext(), None)
     parse = event_query.request_intent
     parsed_responses = []
 
     def capture_parse(*args, **kwargs):
-        response = parse(*args, **kwargs)
+        response = parse_with_backoff(
+            parse, case_id=case["id"], retries=retries, delay=delay, args=args, kwargs=kwargs,
+        )
         parsed_responses.append(response[0])
         return response
 
     with transport, patch.object(event_study, "load_daily_history", side_effect=fixture_history) as history, (
         patch.object(event_study, "current_research_date", return_value=fixture_day)
     ), patch.object(event_query, "request_intent", side_effect=capture_parse) as parser:
-        app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=95)
+        app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=95 + 150 * retries)
         app.session_state["app_mode"] = "事件研究"
         app.secrets["GEMINI_API_KEY"] = api_key or "benchmark-replay"
         app.run()
@@ -248,11 +268,22 @@ def run_case(case, fixture_day, api_key):
             assert count() == 1, "The replay must exercise one SDK request"
         if case["expected"].get("clarification"):
             assert not history.called, "An unsupported question should not fetch quotes"
+            turn = app.session_state["event_chat_turn"]
+            assert parsed_responses, f"{turn.get('message', 'No Gemini response')} {turn.get('diagnostics', ())}"
             parsed = parsed_responses[0]
             assert parsed["confidence"] == "low" and parsed["clarification_needed"]
             assert not parsed["target_tickers"] and not parsed["market_conditions"]
             assert parsed["benchmark_ticker"] is None and parsed["event_category"] is None
-        return check_case(app, case)
+        try:
+            return check_case(app, case)
+        except AssertionError as error:
+            if not parsed_responses:
+                raise
+            fields = ("target_tickers", "benchmark_ticker", "event_category", "market_conditions", "horizons",
+                      "evt_start", "evt_end", "calendar_days", "rate_change_bps", "confidence",
+                      "start_year", "end_year", "after_hours", "clarification_needed", "unsupported_conditions")
+            diagnostics = {name: parsed_responses[0].get(name) for name in fields}
+            raise AssertionError(f"{error}｜Gemini 欄位 {json.dumps(diagnostics, ensure_ascii=False)}") from None
 
 
 def main():
@@ -261,7 +292,12 @@ def main():
     modes.add_argument("--replay", action="store_true", help="Force offline Gemini response replay.")
     modes.add_argument("--live", action="store_true", help="Require a real Gemini key; prices are still deterministic.")
     cli.add_argument("--case", metavar="ID", help="Run just one failing or targeted case.")
+    cli.add_argument("--delay", type=float, default=4.0, help="Seconds between live cases (default 4).")
+    cli.add_argument("--rate-retries", type=int, default=2,
+                     help="Maximum additional attempts after rate limits or gateway outages (default 2).")
     args = cli.parse_args()
+    if not 0 <= args.delay <= 60 or not 0 <= args.rate_retries <= 5:
+        cli.error("--delay must be 0..60 seconds and --rate-retries must be 0..5")
     suite = json.loads(Path(__file__).with_name("kensho_benchmark_cases.json").read_text())
     cases = [case for case in suite["cases"] if not args.case or case["id"] == args.case]
     if not cases:
@@ -271,9 +307,12 @@ def main():
         cli.error("No Gemini key found in the environment or project .env")
     print(f"Parser: {'Gemini API' if key else 'SDK replay'} | Prices: deterministic fixture", flush=True)
     failed = 0
-    for case in cases:
+    for index, case in enumerate(cases):
+        if key and index:
+            sleep(args.delay)
         try:
-            info = run_case(case, date.fromisoformat(suite["fixture_date"]), key)
+            info = run_case(case, date.fromisoformat(suite["fixture_date"]), key,
+                            retries=args.rate_retries if key else 0, delay=args.delay)
             print(f"PASS {case['id']} {case['title']}｜{info}", flush=True)
         except Exception as error:
             failed += 1

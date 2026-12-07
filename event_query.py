@@ -12,7 +12,7 @@ from urllib.parse import quote
 import httpx2
 from google import genai
 from google.genai import errors, types
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from event_study import ESTIMATION_WINDOW, EVENT_WINDOW, GLOBAL_ALIASES, MarketCondition, StudyQuery, YAHOO_SYMBOL
 
@@ -62,7 +62,12 @@ universe_page（預設 1）。只問指定股票時 universe_category 與 univer
 只把使用者明寫為事件日期的日期寫到 inferred_event_dates，例如 2025/01/16 或 2025年1月16日轉成 2025-01-16。
 若問「前十次法說」或給的是資料查詢年份區間，inferred_event_dates 應是空陣列；年份範圍使用 start_year/end_year。
 after_hours 只有使用者明確指定盤後或盤中時才填 true/false，否則 null，由官方時間或程式保守預設。
-est_start/est_end 預設 -120/-11，evt_start/evt_end 預設 -5/10，horizons 預設 [1,5,20]。
+若明確說「以下一個交易日起算」，after_hours=true。順延只改 t=0 的日期，evt_start 永遠不能大於 0。
+est_start/est_end 預設 -120/-11，evt_start/evt_end 預設 -5/10。
+事件窗和摘要期間是兩個不同欄位。使用「預設事件窗」時 evt_start=-5、evt_end=10，
+就算使用者只問後 5 天或指定次日開始，也保留該窗口。明確寫出 t=-5 到 t=+5 時，填 -5 和 5。
+horizons 只列出使用者要求的報告日數。「摘要看第 5 個觀察交易日」填 [5]，不要加上 [1,5,20]；
+只有完全未指定觀察期間時才用 [1,5,20]。
 若是「未來 30 天」「接下來一個月」等自然日長度，填 calendar_days=30，由程式換算為交易日；明示交易日時 calendar_days=null。
 「一週／兩週」在交易日觀察語境中用 5／10 天；「事件日前後 5 個交易日」使用 evt_start=-5、evt_end=5。
 使用者明確說「事件後 5 個交易日」時填 horizons=[5]。sample_limit 預設 10。
@@ -98,13 +103,13 @@ class EventIntent(BaseModel):
     inferred_event_dates: list[str]
     est_start: int
     est_end: int
-    evt_start: int
-    evt_end: int
-    horizons: list[int]
+    evt_start: int = Field(description="事件窗起點，必須 <=0。使用預設事件窗時填 -5。")
+    evt_end: int = Field(description="事件窗終點。使用預設事件窗時填 10。與摘要觀察日分開。")
+    horizons: list[int] = Field(description="使用者指定的摘要交易日數。指定第 5 個觀察日填 [5]。")
     sample_limit: int
     start_year: int | None
     end_year: int | None
-    after_hours: bool | None
+    after_hours: bool | None = Field(description="明確指定以事件日下一交易日為 t=0 時填 true。")
     rate_change_bps: int | None
     action_kind: Literal["cash", "shares"] | None
     confidence: Literal["high", "medium", "low"]
@@ -230,6 +235,17 @@ def validate_intent(
     estimate = intent["est_start"], intent["est_end"]
     event = intent["evt_start"], intent["evt_end"]
     horizons = tuple(sorted(set(intent["horizons"])))
+    normalized = unicodedata.normalize("NFKC", question).replace("−", "-")
+    explicit_window = re.search(r"t\s*=\s*([+-]?\d+)\s*(?:到|至|~|–|—)\s*t\s*=\s*([+-]?\d+)", normalized, re.I)
+    if explicit_window:
+        event = int(explicit_window[1]), int(explicit_window[2])
+    elif re.search(r"預設(?:的)?事件窗|事件窗(?:維持|使用|採用|設為)預設", normalized):
+        event = EVENT_WINDOW
+    if endpoint := re.search(r"第\s*(\d+)\s*個觀察交易日", normalized):
+        horizons = (int(endpoint[1]),)
+    after_hours = intent["after_hours"]
+    if re.search(r"(?:以下|從下|的下)一個交易日起算", normalized):
+        after_hours = True
     calendar_days = intent["calendar_days"]
     if calendar_days is not None:
         if not 1 <= calendar_days <= 84:
@@ -275,7 +291,7 @@ def validate_intent(
     return StudyQuery(
         symbols, category, len(dates) if dates else limit, horizons, dates, start_year, end_year,
         benchmark_ticker=benchmark.upper() if benchmark else None, event_ticker=event_ticker,
-        est_window=estimate, evt_window=event, after_hours=intent["after_hours"],
+        est_window=estimate, evt_window=event, after_hours=after_hours,
         rate_change_bps=rate_change, action_kind=intent["action_kind"],
         market_conditions=conditions, calendar_days=calendar_days,
     )
