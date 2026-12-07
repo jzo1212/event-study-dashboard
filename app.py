@@ -60,6 +60,14 @@ st.markdown("""<style>
 .st-key-diagnosis_header [data-testid="stSelectbox"] { max-width: 5rem; }
 .block-container { padding-top: 2rem; max-width: 1400px; }
 h1, h2, h3 { letter-spacing: -0.02em; }
+[data-testid="stHeadingWithActionElements"] > :target:has([aria-label="Link to heading"]) {
+  scroll-margin-top: 4rem;
+}
+[data-testid="stHeadingWithActionElements"] > :target:has([aria-label="Link to heading"]) [data-heading-text] {
+  text-decoration: underline;
+  text-decoration-color: #00D4AA;
+  text-underline-offset: 0.2em;
+}
 .st-key-financial_quality_heading [data-testid="stHorizontalBlock"] {
   width: fit-content; max-width: 100%; flex-wrap: nowrap; gap: 0.35rem;
 }
