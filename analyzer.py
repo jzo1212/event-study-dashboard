@@ -91,61 +91,113 @@ def _swing_context(data: pd.DataFrame, lookback: int = 20) -> dict:
     return output
 
 
+def _bounded_number(value, minimum=-math.inf, maximum=math.inf):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and minimum <= number <= maximum else None
+
+
 def calculate_action_ratio(valuation_status, gross_margin, op_margin, sentiment_score,
-                           truth_label, position_status="空手觀望", risk_level="穩健型") -> dict:
-    """以啟發式規則計算示意比例；情緒分採用本程式的 0～100 分。"""
-    missing_note = "尚未納入：個人收入、可承受損失、投資期限、其他資產、成本、流動性，以及即時委買委賣與法人籌碼。"
-    unavailable = {"potential_score": None, "potential_level": "資料不足", "buy_pct": None, "sell_pct": None}
-    if position_status not in ("空手觀望", "已持有部位") or risk_level not in ("保守型", "穩健型", "積極型"):
-        return {**unavailable, "ratio_reason": "持倉狀態或風險偏好無效。" + missing_note}
-    values = []
-    missing = []
-    for label, value in (("毛利率", gross_margin), ("營業利益率", op_margin), ("綜合情緒分", sentiment_score)):
-        try:
-            number = float(value)
-        except (TypeError, ValueError, OverflowError):
-            number = math.nan
-        if not math.isfinite(number) or (label == "綜合情緒分" and not 0 <= number <= 100):
-            missing.append(label)
-        values.append(number)
-    gross, operating, sentiment = values
-    valuation_status = valuation_status if isinstance(valuation_status, str) else ""
-    truth_label = truth_label if isinstance(truth_label, str) else ""
-    if "低估" in valuation_status and "高估" not in valuation_status:
-        value_score = 25
-    elif "高估" in valuation_status and "低估" not in valuation_status:
-        value_score = 0
-    elif "合理區間" in valuation_status:
-        value_score = 13
-    else:
-        missing.append("有效估值")
-    if "無量拉盤" in truth_label or "帶量下殺" in truth_label:
-        volume_score = 0
-    elif "真實買盤" in truth_label:
-        volume_score = 15
-    elif any(word in truth_label for word in ("溫和緩漲", "溫和下跌", "量縮下跌", "盤整")):
-        volume_score = 7.5
-    else:
-        missing.append("量價診斷")
-    if missing:
-        return {**unavailable, "ratio_reason": f"缺少{'、'.join(missing)}，暫時無法計算買賣比例。" + missing_note}
-    gross_score = min(20, max(0, gross / 50 * 20))
-    op_score = min(15, max(0, operating / 30 * 15))
-    sentiment_points = sentiment / 100 * 25
-    score = round(value_score + gross_score + op_score + sentiment_points + volume_score, 1)
+                           truth_label, position_status="空手觀望", risk_level="穩健型",
+                           *, conditions=None) -> dict:
+    """依有效訊號估算情境分數，再套用可選的交易與資金限制。"""
+    unavailable = {"potential_score": None, "potential_level": "資料不足", "buy_pct": None,
+                   "sell_pct": None, "coverage_pct": 0, "buy_amount": None}
+    risk_factor = {"保守型": 0.5, "穩健型": 0.75, "積極型": 1.0}.get(risk_level)
+    if position_status not in ("空手觀望", "已持有部位") or risk_factor is None:
+        return {**unavailable, "ratio_reason": "持倉狀態或風險偏好無效。"}
+
+    gross = _bounded_number(gross_margin)
+    operating = _bounded_number(op_margin)
+    sentiment = _bounded_number(sentiment_score, 0, 100)
+    valuation = valuation_status if isinstance(valuation_status, str) else ""
+    truth = truth_label if isinstance(truth_label, str) else ""
+    value_points = None
+    if "合理區間" in valuation:
+        value_points = 13
+    elif "低估" in valuation and "高估" not in valuation:
+        value_points = 25
+    elif "高估" in valuation and "低估" not in valuation:
+        value_points = 0
+    volume_points = None
+    if "無量拉盤" in truth or "帶量下殺" in truth:
+        volume_points = 0
+    elif "真實買盤" in truth:
+        volume_points = 15
+    elif any(word in truth for word in ("溫和緩漲", "溫和下跌", "量縮下跌", "盤整")):
+        volume_points = 7.5
+
+    signals = [
+        ("估值", value_points, 25),
+        ("毛利率", min(20, max(0, gross * 0.4)) if gross is not None else None, 20),
+        ("營業利益率", min(15, max(0, operating * 0.5)) if operating is not None else None, 15),
+        ("綜合情緒", sentiment / 4 if sentiment is not None else None, 25),
+        ("量價", volume_points, 15),
+    ]
+    missing = [label for label, points, _ in signals if points is None]
+    used = [(label, points, weight) for label, points, weight in signals if points is not None]
+    coverage = sum(weight for _, _, weight in used)
+    conditions = conditions or {}
+    for key, label in (("order_imbalance_pct", "委買委賣"), ("institutional_net_pct", "法人籌碼")):
+        flow = _bounded_number(conditions.get(key), -100, 100)
+        if flow is not None:
+            used.append((label, (flow + 100) / 40, 5))
+    if not used:
+        return {**unavailable, "ratio_reason": "目前沒有可用的評分訊號。缺少" + "、".join(missing) + "。"}
+
+    weight = sum(weight for _, _, weight in used)
+    raw_score = 100 * sum(points for _, points, _ in used) / weight
+    # 部分資料的分數向中性 50 收斂，避免一項訊號被放大成結論。
+    confidence = min(1, weight / 100)
+    score = round(50 + (raw_score - 50) * confidence, 1)
     level = "高潛力" if score >= 75 else "中性偏多" if score >= 60 else "觀望" if score >= 40 else "高風險"
-    risk_factor = {"保守型": 0.5, "穩健型": 0.75, "積極型": 1.0}[risk_level]
-    if position_status == "空手觀望":
-        buy = round(max(0, (score - 40) / 60) * 100 * risk_factor)
-        sell = 0
-    else:
+    buy = max(0, (score - 40) / 60) * 100 * risk_factor * confidence if position_status == "空手觀望" else 0
+    sell = max(0, (60 - score) / 60) * 100 * (1.5 - risk_factor) * confidence if position_status == "已持有部位" else 0
+
+    adjustments = []
+    cost = _bounded_number(conditions.get("trade_cost_pct"), 0, 100)
+    if cost is not None:
+        buy, sell = max(0, buy - cost), max(0, sell - cost)
+        adjustments.append(f"交易成本各扣 {cost:g} 個百分點")
+    loss = _bounded_number(conditions.get("max_loss_pct"), 0, 100)
+    if loss is not None:
+        buy = min(buy, loss)
+        adjustments.append(f"可承受損失將買進上限設為 {loss:g}%（以投入部位全損估算）")
+    horizon = _bounded_number(conditions.get("investment_months"), 0)
+    if horizon is not None:
+        buy *= min(1, horizon / 12)
+        adjustments.append(f"期限 {horizon:g} 個月，買進比例乘以 {min(1, horizon / 12):.0%}")
+    exposure = _bounded_number(conditions.get("related_assets_pct"), 0, 100)
+    if exposure is not None:
+        buy *= 1 - exposure / 100
+        adjustments.append(f"同類資產占比 {exposure:g}%，下調新增配置")
+    liquidity = _bounded_number(conditions.get("liquidity_cap_pct"), 0, 100)
+    if liquidity is not None:
+        buy, sell = min(buy, liquidity), min(sell, liquidity)
+        adjustments.append(f"流動性限制單次執行上限為 {liquidity:g}%")
+    income = _bounded_number(conditions.get("monthly_income"), 0)
+    capital = _bounded_number(conditions.get("available_capital"), 0)
+    budget = capital if capital is not None else income
+    if income is not None and capital is not None:
+        buy = min(buy, min(income, capital) / capital * 100) if capital else 0
+        adjustments.append("買進金額以每月可支配收入為上限")
+    elif income is not None:
+        adjustments.append("以每月可支配收入為可投入資金")
+    if budget == 0:
         buy = 0
-        sell = round(max(0, (60 - score) / 60) * 100 * (1.5 - risk_factor))
-    reason = (f"估值 {value_score:g}/25、毛利率 {gross_score:.1f}/20、營益率 {op_score:.1f}/15、"
-              f"情緒 {sentiment_points:.1f}/25、量價 {volume_score:g}/15；持倉為{position_status}、風險偏好為{risk_level}。"
-              "空手時買進比例以可投入資金為分母；持有時賣出比例以現有持股為分母。"
-              "比例是固定規則的情境示意，並非個人化投資建議。" + missing_note)
-    return {"potential_score": score, "potential_level": level, "buy_pct": buy, "sell_pct": sell, "ratio_reason": reason}
+    buy_amount = budget * (buy / 100) if budget is not None and position_status == "空手觀望" else None
+
+    details = "、".join(f"{label} {points:g}/{weight}" for label, points, weight in used)
+    reason = f"納入{details}。原始資料覆蓋 {coverage}%。"
+    if missing:
+        reason += "目前缺少" + "、".join(missing) + "。部分資料的分數向中性靠攏，並縮小買賣比例。"
+    if adjustments:
+        reason += "已套用：" + "、".join(adjustments) + "。"
+    reason += "買進比例以可投入資金為分母，賣出比例以現有持股為分母。這是規則式情境試算。"
+    return {"potential_score": score, "potential_level": level, "buy_pct": round(buy, 2), "sell_pct": round(sell, 2),
+            "coverage_pct": coverage, "buy_amount": buy_amount, "ratio_reason": reason}
 
 
 def analyze_price_volume_truth(ticker, timeframe="日線") -> dict:
@@ -437,22 +489,26 @@ def analyze_sentiment(name: str, ticker: str) -> dict:
             failures.append(category)
     news_score = max(0, min(100, (sum(raw_scores) / (len(raw_scores) * 2)) * 50 + 50)) if raw_scores else None
 
-    price_score = 50.0
+    price_score = None
     last_price = ma60 = None
     try:
         history = yf.Ticker(ticker).history(period="6mo", auto_adjust=True)
         if not history.empty:
-            last_price = float(history["Close"].iloc[-1])
-        if len(history) >= 20:
-            ma60 = float(history["Close"].rolling(60, min_periods=20).mean().iloc[-1])
-            price_score = max(0, min(100, 50 + ((last_price / ma60 - 1) * 500))) if ma60 else 50.0
+            closes = pd.to_numeric(history["Close"], errors="coerce")
+            closes = closes[(closes > 0) & (closes < math.inf)]
+            if not closes.empty:
+                last_price = float(closes.iloc[-1])
+            if len(closes) >= 20:
+                ma60 = float(closes.tail(60).mean())
+                price_score = max(0, min(100, 50 + (last_price / ma60 - 1) * 500))
     except Exception:
         pass
 
-    combined = round(news_score * 0.45 + price_score * 0.55, 1) if news_score is not None else None
+    components = [(score, weight) for score, weight in ((news_score, 0.45), (price_score, 0.55)) if score is not None]
+    combined = round(sum(score * weight for score, weight in components) / sum(weight for _, weight in components), 1) if components else None
     label = "資料不足" if combined is None else "偏多" if combined >= 60 else "偏空" if combined < 40 else "中性觀望"
     return {
         "綜合情緒分": combined, "判讀標籤": label, "新聞情緒分": round(news_score, 1) if news_score is not None else None,
-        "資金分": round(price_score, 1), "現價": last_price, "60日均線": ma60, "news": news,
+        "資金分": round(price_score, 1) if price_score is not None else None, "現價": last_price, "60日均線": ma60, "news": news,
         "新聞抓取失敗類別": failures,
     }

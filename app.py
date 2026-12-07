@@ -109,7 +109,7 @@ TOOLTIPS = {
     "yield": "殖利率＝近一期現金股利 ÷ 股價。較高代表現金回饋相對股價較多，但也要確認配息是否能由穩定獲利支撐。",
     "news": "新聞情緒分依個股、全球市場、總體經濟與科技新聞標題中的正負關鍵字換算，每類最多 6 則；僅為簡易輔助訊號。",
     "flow": "市場資金分依近半年收盤價相對 60 日均線的位置換算為 0～100 分；高於均線越多分數越高，代表短中期價格動能偏強。",
-    "sentiment": "綜合情緒分＝新聞情緒分 45%＋市場資金分 55%。60 分以上偏多、40 分以下偏空，介於兩者為中性觀望。",
+    "sentiment": "綜合情緒分＝新聞情緒分 45%＋市場資金分 55%。缺一項時採用可取得的一項。60 分以上偏多，低於 40 分偏空，其餘為中性觀望。",
     "valuation": "以最新可得股價 ÷ 目前本益比反推 EPS，再乘以自訂合理本益比。偏離度＝（現價－合理價）÷ 合理價；超過正負 15% 分別視為高估或低估。",
 }
 
@@ -121,6 +121,7 @@ def cached_financials(tickers: tuple[str, ...]) -> pd.DataFrame:
 
 @st.cache_data(ttl=3600, show_spinner="正在彙整新聞與資金情緒…")
 def cached_sentiment(name: str, ticker: str) -> dict:
+    """快取新聞與資金訊號，保留各來源缺值。"""
     return analyzer.analyze_sentiment(name, ticker)
 
 
@@ -245,29 +246,68 @@ def positive_number(value: float | None) -> float | None:
     return float(value)
 
 
-@st.dialog("輸入估值條件")
+@st.dialog("手動輸入診斷條件", width="large")
 def show_valuation_inputs(name, ticker, currency, automatic_price, automatic_pe, fair_pe):
     key = f"valuation_inputs_{ticker}"
+    conditions_key = f"diagnosis_conditions_{ticker}"
     saved_price, saved_pe = st.session_state.get(key, (None, None))
+    saved_conditions = st.session_state.get(conditions_key, {})
     price_label = f"股價（{currency}）" if currency else "股價"
+    currency_suffix = f"（{currency}）" if currency else ""
     st.markdown(f"**{name}（{ticker}）**")
     st.caption(f"自動取得的股價 {fmt(automatic_price)}，目前本益比 {fmt(automatic_pe, ' 倍')}。合理本益比基準 {fair_pe:.2f} 倍，可在側欄調整。")
+    st.caption("所有欄位可留空。填入的條件只保留在此網頁工作階段，並套用至這檔標的。")
     with st.form("manual_valuation_form"):
-        price = st.number_input(price_label, min_value=0.0, value=saved_price,
-                                placeholder="留空使用自動股價", format="%.4f")
-        pe = st.number_input("目前本益比（倍）", min_value=0.0, value=saved_pe,
-                             placeholder="留空使用自動本益比", format="%.2f")
+        price_col, pe_col = st.columns(2)
+        price = price_col.number_input(price_label, min_value=0.0, value=saved_price,
+                                       placeholder="使用自動股價", format="%.4f")
+        pe = pe_col.number_input("目前本益比（倍）", min_value=0.0, value=saved_pe,
+                                 placeholder="使用自動本益比", format="%.2f")
+        st.markdown("**個人資金與投資條件**")
+        personal_col, risk_col = st.columns(2)
+        with personal_col:
+            personal_fields = [
+                ("monthly_income", f"每月可支配收入{currency_suffix}", None, "扣除生活費及必要支出後，每月可用於投資的金額。"),
+                ("available_capital", f"可投入資金{currency_suffix}", None, "買進比例的分母。留空時，可用已填的每月可支配收入作為基準。"),
+                ("related_assets_pct", "其他同類資產占投資組合（%）", 100.0, "填寫其他同產業或類似風險資產的占比。占比越高，試算的新增配置越低。"),
+            ]
+            conditions = {field: st.number_input(label, min_value=0.0, max_value=upper,
+                                                 value=saved_conditions.get(field), help=help_text)
+                          for field, label, upper, help_text in personal_fields}
+        with risk_col:
+            risk_fields = [
+                ("max_loss_pct", "可承受損失（%）", 100.0, "以可投入資金為分母。用部位全損作為保守情境，限制單一標的的買進比例。"),
+                ("investment_months", "投資期限（月）", None, "未滿 12 個月時，試算按期限比例縮減買進。"),
+                ("trade_cost_pct", "預估交易成本（%）", 100.0, "包含手續費、稅和滑價。模型以相同百分點減少買賣試算比例。"),
+            ]
+            conditions.update({field: st.number_input(label, min_value=0.0, max_value=upper,
+                                                       value=saved_conditions.get(field), help=help_text)
+                               for field, label, upper, help_text in risk_fields})
+        st.markdown("**流動性與籌碼**")
+        st.caption("可填入從券商或交易所看到的行情。使用者輸入的籌碼數字是快照。")
+        liquidity_col, orders_col, institutions_col = st.columns(3)
+        conditions["liquidity_cap_pct"] = liquidity_col.number_input(
+            "流動性可執行上限（%）", min_value=0.0, max_value=100.0, value=saved_conditions.get("liquidity_cap_pct"),
+            help="依成交深度可接受的單次最大比例，買進以可投入資金、賣出以持股為分母。",
+        )
+        conditions["order_imbalance_pct"] = orders_col.number_input(
+            "即時委買賣差（%）", min_value=-100.0, max_value=100.0, value=saved_conditions.get("order_imbalance_pct"),
+            help="（委買量－委賣量）÷（委買量＋委賣量）×100。分母需大於零。",
+        )
+        conditions["institutional_net_pct"] = institutions_col.number_input(
+            "法人淨買賣占成交量（%）", min_value=-100.0, max_value=100.0, value=saved_conditions.get("institutional_net_pct"),
+            help="同一期間的法人淨買超量 ÷ 成交量 ×100。買超填正、賣超填負。",
+        )
         submitted = st.form_submit_button("套用並重新計算", type="primary")
     if submitted:
-        effective_price = automatic_price if price is None else price
-        effective_pe = automatic_pe if pe is None else pe
-        if evaluate_valuation(effective_price, effective_pe, fair_pe)["合理股價"] is None:
-            st.error("請確認股價和目前本益比都有有效的正數。系統有自動資料的欄位可留空。")
+        if any(value is not None and positive_number(value) is None for value in (price, pe)):
+            st.error("手動填寫的股價與目前本益比須為正數。也可留空，使用現有資料。")
         else:
             if price is None and pe is None:
                 st.session_state.pop(key, None)
             else:
                 st.session_state[key] = (price, pe)
+            st.session_state[conditions_key] = {field: value for field, value in conditions.items() if value is not None}
             st.rerun()
 
 
@@ -1018,23 +1058,22 @@ if section in ("個股總覽", "量價診斷"):
 
 df = cached_financials((ticker,))
 if df.empty:
-    st.error("目前無法取得財報資料。請確認代號（台股通常使用 .TW）或稍後重試。")
-    st.button("重新取得資料", on_click=refresh_stock_data, args=(name, ticker, timeframe))
-    st.stop()
+    st.warning("目前無法取得財報。個股診斷會使用其餘可用資料。")
 
-years = sorted(df["年份"].unique().tolist(), reverse=True)
+years = sorted(df["年份"].unique().tolist(), reverse=True) or [None]
 period_options = ["Q1", "Q2", "Q3", "Q4", "全年平均"]
 financial_fields = {"單季營收(億)": "單季營收", "毛利率(%)": "毛利率", "營業利益率(%)": "營業利益率"}
 with st.sidebar:
     period_title_col, year_col = st.columns([3, 2], vertical_alignment="center")
     period_title_col.markdown("財報週期")
-    selected_year = year_col.selectbox("近五年年份", years, label_visibility="collapsed", key=f"financial_year_{ticker}")
+    selected_year = year_col.selectbox("近五年年份", years, label_visibility="collapsed", key=f"financial_year_{ticker}",
+                                       format_func=lambda year: "無資料" if year is None else str(year), disabled=df.empty)
     year_rows = df.loc[df["年份"].eq(selected_year)]
     available_periods = set(year_rows.dropna(subset=list(financial_fields), how="all")["季度"])
     default_period = next((period for period in reversed(period_options[:-1]) if period in available_periods), "全年平均")
     selected_period = st.selectbox(
         "財報週期", period_options, index=period_options.index(default_period), label_visibility="collapsed",
-        key=f"financial_period_{ticker}_{selected_year}",
+        key=f"financial_period_{ticker}_{selected_year}", disabled=df.empty,
     )
     st.divider()
     st.caption(f"目前分析：{name}（{ticker}）")
@@ -1048,8 +1087,12 @@ if "新聞抓取失敗類別" not in sentiment:
     cached_sentiment.clear()
     sentiment = cached_sentiment(name, ticker)
 automatic_price = positive_number(sentiment["現價"])
-automatic_pe = positive_number(df["本益比"].iloc[0])
+if automatic_price is None and (quote := cached_intraday_quote(ticker)) is not None:
+    automatic_price = quote[0]
+automatic_pe = positive_number(df["本益比"].iloc[0]) if not df.empty else None
 valuation_key = f"valuation_inputs_{ticker}"
+conditions_key = f"diagnosis_conditions_{ticker}"
+diagnosis_conditions = st.session_state.get(conditions_key, {})
 manual_price, manual_pe = st.session_state.get(valuation_key, (None, None))
 valuation_price = manual_price if manual_price is not None else automatic_price
 valuation_pe = manual_pe if manual_pe is not None else automatic_pe
@@ -1063,7 +1106,7 @@ if "swing" not in price_volume:
     price_volume = cached_price_volume(ticker, timeframe)
 action = calculate_action_ratio(valuation["高低估狀態"], record.get("毛利率(%)"),
                                 record.get("營業利益率(%)"), sentiment["綜合情緒分"],
-                                price_volume["truth_label"], position_status, risk_level)
+                                price_volume["truth_label"], position_status, risk_level, conditions=diagnosis_conditions)
 
 if section == "個股總覽":
     with summary_slot:
@@ -1073,7 +1116,7 @@ if section == "個股總覽":
         kpi3.metric("綜合情緒", "—" if sentiment["綜合情緒分"] is None else f"{sentiment['綜合情緒分']:.1f}／100", sentiment["判讀標籤"], help=TOOLTIPS["sentiment"])
         money_card(kpi4, "公司市值", format_market_cap(market_cap, ""), market_currency)
 
-if section in ("個股總覽", "財報分析") and missing_financials:
+if section in ("個股總覽", "財報分析") and not df.empty and missing_financials:
     st.warning(f"Yahoo Finance 的 {selected_year} 年 {selected_period} 財報缺少{'、'.join(missing_financials)}。可切換到其他期間查看。")
 
 
@@ -1082,7 +1125,7 @@ if section == "財報分析":
     with strategy_tab:
         with st.container(key="financial_quality_heading"):
             heading, glossary = st.columns([5, 1], vertical_alignment="bottom")
-            heading.subheader(f"{selected_year} 年 {selected_period} 財務品質")
+            heading.subheader(f"{selected_year} 年 {selected_period} 財務品質" if selected_year is not None else "財務品質")
             if glossary.button("📖", help="開啟金融名詞小百科", key="financial_glossary"):
                 show_glossary()
         left, right = st.columns(2)
@@ -1127,11 +1170,11 @@ if section == "財報分析":
                 "估值偏離(%)": st.column_config.NumberColumn("估值偏離(%)", help=TOOLTIPS["valuation"], format="%.2f%%"),
                 "高低估狀態": st.column_config.TextColumn("高低估狀態", help=TOOLTIPS["valuation"]),
                 "上漲潛能分": st.column_config.NumberColumn("上漲潛能分", help="以估值、獲利率、情緒與量價規則計算的示意分數。", format="%.1f"),
-                "建議買進(%)": st.column_config.NumberColumn("建議買進(%)", help="空手時以可投入資金為分母的模型示意比例。", format="%.0f%%"),
-                "建議賣出(%)": st.column_config.NumberColumn("建議賣出(%)", help="持有時以現有持股為分母的模型示意比例。", format="%.0f%%"),
+                "建議買進(%)": st.column_config.NumberColumn("建議買進(%)", help="空手時以可投入資金為分母的模型示意比例。", format="%.2f%%"),
+                "建議賣出(%)": st.column_config.NumberColumn("建議賣出(%)", help="持有時以現有持股為分母的模型示意比例。", format="%.2f%%"),
             },
         )
-        st.info(f"預設判讀：{sentiment['判讀標籤']}。新聞分 {fmt(sentiment['新聞情緒分'])}、資金分 {sentiment['資金分']:.1f}；搭配營運趨勢做中長線觀察。")
+        st.info(f"預設判讀：{sentiment['判讀標籤']}。新聞分 {fmt(sentiment['新聞情緒分'])}、資金分 {fmt(sentiment['資金分'])}。")
 
     with builder_tab:
         st.caption("調整權重，建立你自己的篩選視角。")
@@ -1146,7 +1189,7 @@ if section == "財報分析":
         if total == 0:
             st.warning("請至少設定一項權重。")
         elif sentiment_weight and sentiment["綜合情緒分"] is None:
-            st.warning("新聞資料不足，無法計算含情緒權重的分數。")
+            st.warning("目前無可用的情緒分，請調整情緒權重。")
         else:
             gross_score = safe_score(record.get("毛利率(%)"), 2)
             op_score = safe_score(record.get("營業利益率(%)"), 3)
@@ -1179,17 +1222,24 @@ if section == "最新新聞":
 
 if section == "個股總覽":
     score_col, buy_col, sell_col = st.columns(3)
-    score_col.metric("上漲潛能分數", fmt(action["potential_score"], " / 100"), action["potential_level"])
+    score_level = action["potential_level"]
+    if action["potential_score"] is not None and action["coverage_pct"] < 100:
+        score_level += f" · 部分資料 {action['coverage_pct']}%"
+    score_col.metric("上漲潛能分數", fmt(action["potential_score"], " / 100"), score_level)
     buy_col.metric("建議買進比例 (%)", fmt(action["buy_pct"], "%"))
     sell_col.metric("建議賣出比例 (%)", fmt(action["sell_pct"], "%"))
+    if action["buy_amount"] is not None:
+        buy_col.caption(f"試算投入金額 {fmt(action['buy_amount'])}（{market_currency or '幣別未提供'}）")
     if action["potential_score"] is not None:
         st.progress(int(action["potential_score"]))
-    elif sentiment["綜合情緒分"] is None or valuation["合理股價"] is None or price_volume["vol_ratio"] is None:
+    if df.empty or sentiment["綜合情緒分"] is None or valuation["合理股價"] is None or price_volume["vol_ratio"] is None:
         st.button("重新取得資料", on_click=refresh_stock_data, args=(name, ticker, timeframe))
     st.caption(action["ratio_reason"])
-    if valuation["合理股價"] is None or valuation_key in st.session_state:
-        if st.button("輸入估值條件"):
-            show_valuation_inputs(name, ticker, market_currency, automatic_price, automatic_pe, fair_pe)
+    if st.button("手動輸入診斷條件"):
+        show_valuation_inputs(name, ticker, market_currency, automatic_price, automatic_pe, fair_pe)
+    if diagnosis_conditions and st.button("清除選填條件"):
+        st.session_state.pop(conditions_key, None)
+        st.rerun()
     if valuation_key in st.session_state:
         st.caption(f"已套用手動估值條件。本次使用股價 {fmt(valuation_price)}（{market_currency or '幣別未提供'}）、目前本益比 {fmt(valuation_pe, ' 倍')}。")
         if st.button("恢復自動估值"):
