@@ -11,6 +11,8 @@ import pandas as pd
 import requests
 import yfinance as yf
 
+import taiwan_data
+
 
 logger = logging.getLogger(__name__)
 FINANCIAL_COLUMNS = [
@@ -221,11 +223,24 @@ def analyze_price_volume_truth(ticker, timeframe="日線") -> dict:
         result["白話解析"] = "請提供有效的股票代號。"
         result["truth_detail"] = result["白話解析"]
         return result
+    period, interval = settings[timeframe]
     try:
-        period, interval = settings[timeframe]
         history = yf.Ticker(ticker.strip()).history(period=period, interval=interval, auto_adjust=True)
-        if history is None or history.empty or not {"Open", "High", "Low", "Close", "Volume"}.issubset(history.columns):
+    except Exception as error:
+        logger.warning("Yahoo Finance %s %s history failed (%s)", ticker, interval, type(error).__name__)
+        history = pd.DataFrame()
+    price_columns = {"Open", "High", "Low", "Close", "Volume"}
+    if history is None or history.empty or not price_columns.issubset(history.columns):
+        span = {"日線": pd.DateOffset(months=6), "週線": pd.DateOffset(years=2), "月線": pd.DateOffset(years=5)}
+        start = (pd.Timestamp.now(tz="Asia/Taipei") - span[timeframe]).date().isoformat()
+        history = taiwan_data.daily_prices(ticker, start=start)
+        if history.empty:
             return result
+        if interval != "1d":
+            buckets = history.index.to_period("W-SUN" if interval == "1wk" else "M").start_time
+            history = history.groupby(buckets).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+        result["價格來源"] = "FinMind 未還原權息日行情"
+    try:
         data = history.copy().sort_index()
         for column in ("Open", "High", "Low", "Close", "Volume"):
             data[column] = pd.to_numeric(data[column], errors="coerce").replace([float("inf"), float("-inf")], float("nan"))
@@ -398,6 +413,8 @@ def _period_row(ticker: str, statement: pd.DataFrame, period: pd.Timestamp, pe: 
 
 
 def _financial_rows(stock, ticker, attribute, min_year, pe, dividend_yield, label=None):
+    if stock is None:
+        return []
     try:
         statement = getattr(stock, attribute)
         if statement is None or statement.empty:
@@ -419,8 +436,8 @@ def _financial_rows(stock, ticker, attribute, min_year, pe, dividend_yield, labe
 def fetch_5yr_financials(tickers: list[str] | tuple[str, ...] | str, *, include_market_data: bool = True) -> pd.DataFrame:
     """取得代號近五年季報資料及每年的全年平均。
 
-    Yahoo 不保證每支股票都有完整季報；函式會保留可取得資料，並以年報補足
-    完全沒有季報的年份，永遠回傳固定欄位的 DataFrame。
+    優先採用 Yahoo，季報或年報無法取得時可改用台股備援。
+    回傳固定欄位及來源資訊，便於區分缺值與備援資料。
     """
     if isinstance(tickers, str):
         tickers = [tickers]
@@ -430,16 +447,26 @@ def fetch_5yr_financials(tickers: list[str] | tuple[str, ...] | str, *, include_
     min_year = datetime.now().year - 4
     rows: list[dict] = []
     incomplete = {}
+    sources = {}
     for ticker in dict.fromkeys(str(x).strip().upper() for x in tickers if str(x).strip()):
         try:
             stock = yf.Ticker(ticker)
         except Exception as error:
             logger.warning("Yahoo Finance %s initialization failed (%s)", ticker, type(error).__name__)
-            incomplete[ticker] = ["季報", "年報"]
-            continue
-        pe, dividend_yield = _market_multiples(stock) if include_market_data else (None, None)
+            stock = None
+        pe, dividend_yield = _market_multiples(stock) if include_market_data and stock is not None else (None, None)
         quarterly = _financial_rows(stock, ticker, "quarterly_financials", min_year, pe, dividend_yield)
         annual = _financial_rows(stock, ticker, "financials", min_year, pe, dividend_yield, "全年平均")
+        if (not quarterly or not annual) and taiwan_data.stock_code(ticker):
+            backup_quarterly, backup_annual = taiwan_data.income_statements(ticker, min_year)
+            if not backup_quarterly.empty and (not quarterly or not backup_annual.empty):
+                if include_market_data and (pe is None or dividend_yield is None):
+                    backup_pe, backup_yield = taiwan_data.recent_valuation(ticker)
+                    pe = pe if pe is not None else backup_pe
+                    dividend_yield = dividend_yield if dividend_yield is not None else backup_yield
+                quarterly = [_period_row(ticker, backup_quarterly, period, pe, dividend_yield) for period in backup_quarterly]
+                annual = [_period_row(ticker, backup_annual, period, pe, dividend_yield, "全年平均") for period in backup_annual]
+                sources[ticker] = "FinMind"
         missing = [label for label, values in (("季報", quarterly), ("年報", annual)) if not values]
         if missing:
             incomplete[ticker] = missing
@@ -465,6 +492,7 @@ def fetch_5yr_financials(tickers: list[str] | tuple[str, ...] | str, *, include_
     result["_order"] = result["季度"].map(order).fillna(99)
     result = result.sort_values(["代號", "年份", "_order"]).drop(columns="_order").reset_index(drop=True)
     result.attrs["incomplete_statements"] = incomplete
+    result.attrs["financial_sources"] = sources
     return result
 
 

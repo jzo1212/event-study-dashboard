@@ -20,6 +20,7 @@ from plotly.subplots import make_subplots
 import requests
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
+import taiwan_data
 import yfinance as yf
 
 from analyzer import analyze_sentiment, calculate_action_ratio, evaluate_valuation
@@ -125,6 +126,7 @@ class IncompleteFinancials(Exception):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def cached_complete_financials(ticker: str) -> pd.DataFrame:
+    """快取已取得的完整財報，保留備援來源。"""
     frame = analyzer.fetch_5yr_financials(ticker, include_market_data=False)
     if frame.empty or frame.attrs.get("incomplete_statements"):
         raise IncompleteFinancials(frame)
@@ -147,6 +149,7 @@ def cached_sentiment(name: str, ticker: str) -> dict:
 
 @st.cache_data(ttl=3600, show_spinner="正在取得量價資料…")
 def cached_price_volume(ticker: str, timeframe: str) -> dict:
+    """快取量價資料及行情來源。"""
     return analyzer.analyze_price_volume_truth(ticker, timeframe)
 
 
@@ -161,6 +164,8 @@ def refresh_stock_data(name: str, ticker: str, timeframe: str) -> None:
     cached_market_cap.clear(ticker)
     cached_historical_pe.clear(ticker)
     cached_intraday_quote.clear(ticker)
+    cached_taiwan_close.clear(ticker)
+    cached_taiwan_shares.clear(ticker)
     cached_sentiment.clear(name, ticker)
     cached_price_volume.clear(ticker, timeframe)
 
@@ -180,35 +185,60 @@ def cached_intraday_quote(ticker: str) -> tuple[float, pd.Timestamp] | None:
     return None
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def cached_taiwan_close(ticker: str) -> tuple[float, pd.Timestamp] | None:
+    if not taiwan_data.stock_code(ticker):
+        return None
+    start = (pd.Timestamp.now(tz="Asia/Taipei") - pd.Timedelta(days=14)).date().isoformat()
+    prices = taiwan_data.daily_prices(ticker, start=start)
+    if not prices.empty:
+        return float(prices["Close"].iloc[-1]), prices.index[-1]
+    return None
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def cached_taiwan_shares(ticker: str) -> float | None:
+    return taiwan_data.issued_shares(ticker)
+
+
 @st.cache_data(ttl=120, show_spinner=False)
-def cached_market_cap(ticker: str) -> tuple[float | None, str, str, float | None, float | None]:
+def cached_market_cap(ticker: str) -> tuple[float | None, str, str, float | None, float | None, bool]:
+    stock = None
     try:
         stock = yf.Ticker(ticker)
-    except Exception as error:
-        logger.warning("Yahoo Finance %s initialization failed (%s)", ticker, type(error).__name__)
-        return None, "", "", None, None
-    try:
         info = stock.get_info() or {}
     except Exception as error:
-        logger.warning("Yahoo Finance %s get_info failed (%s)", ticker, type(error).__name__)
+        logger.warning("Yahoo Finance %s company data failed (%s)", ticker, type(error).__name__)
         info = {}
     market_cap = positive_number(info.get("marketCap"))
     quote_currency = info.get("currency") or ""
     report_currency = info.get("financialCurrency") or ""
     pe, dividend_yield = analyzer.market_multiples_from_info(info)
-    if not quote_currency:
+    if not quote_currency and stock is not None:
         try:
             quote_currency = stock.fast_info.get("currency") or ""
         except Exception as error:
             logger.warning("Yahoo Finance %s quote currency unavailable (%s)", ticker, type(error).__name__)
-    if market_cap is None:
+    if market_cap is None and stock is not None:
         try:
             market_cap = positive_number(stock.fast_info.get("marketCap"))
         except Exception as error:
             logger.warning("Yahoo Finance %s fast market cap unavailable (%s)", ticker, type(error).__name__)
-    if not quote_currency and ticker.upper().endswith((".TW", ".TWO")):
-        quote_currency = "TWD"
-    return (market_cap / 100_000_000 if market_cap is not None else None, quote_currency, report_currency, pe, dividend_yield)
+    cap_is_estimated = False
+    if taiwan_data.stock_code(ticker):
+        quote_currency = quote_currency or taiwan_data.TAIWAN_CURRENCY
+        if pe is None or dividend_yield is None:
+            backup_pe, backup_yield = taiwan_data.recent_valuation(ticker)
+            pe = pe if pe is not None else backup_pe
+            dividend_yield = dividend_yield if dividend_yield is not None else backup_yield
+        if market_cap is None and quote_currency == taiwan_data.TAIWAN_CURRENCY:
+            close = cached_taiwan_close(ticker)
+            shares = cached_taiwan_shares(ticker) if close is not None else None
+            if shares is not None:
+                market_cap = close[0] * shares
+                cap_is_estimated = True
+    return (market_cap / 100_000_000 if market_cap is not None else None, quote_currency, report_currency, pe,
+            dividend_yield, cap_is_estimated)
 
 
 @st.cache_data(ttl=86400, show_spinner="正在載入上市及上櫃公司名冊…")
@@ -406,10 +436,17 @@ def show_stock_quote_title(title: str, ticker: str, currency: str) -> None:
         value = fmt(price)
         currency_label = f"（{escape(currency or '幣別未提供')}）"
         quote_time = f"{timestamp:%Y-%m-%d %H:%M}（市場當地時間）"
+    label = "現價"
+    if quote is None and (backup := cached_taiwan_close(ticker)) is not None:
+        price, timestamp = backup
+        label = "最近收盤"
+        value = fmt(price)
+        currency_label = f"（{escape(currency or taiwan_data.TAIWAN_CURRENCY)}）"
+        quote_time = f"{timestamp:%Y-%m-%d}（FinMind 日行情）"
 
     st.markdown(
         f"<div class='stock-quote-title'><h1>{escape(title)}</h1>"
-        f"<div class='stock-quote'><div>現價 <span class='stock-quote-value'>{value}</span>"
+        f"<div class='stock-quote'><div>{label} <span class='stock-quote-value'>{value}</span>"
         f"<span class='market-cap-currency'>{currency_label}</span></div>"
         f"<div class='stock-quote-time'>{quote_time}</div></div></div>",
         unsafe_allow_html=True,
@@ -1040,7 +1077,7 @@ with st.sidebar:
             st.session_state.selected_company = options[selected_match]
     selected_company = st.session_state.get("selected_company", {"名稱": "台積電", "代號": "2330.TW"})
     ticker, name = selected_company["代號"], selected_company["名稱"]
-    market_cap, market_currency, financial_currency, automatic_pe, dividend_yield = cached_market_cap(ticker)
+    market_cap, market_currency, financial_currency, automatic_pe, dividend_yield, cap_is_estimated = cached_market_cap(ticker)
     currency_key = f"last_report_currency_{ticker}"
     if financial_currency:
         st.session_state[currency_key] = financial_currency
@@ -1091,7 +1128,7 @@ if section in ("個股總覽", "量價診斷"):
     show_stock_quote_title(stock_title, ticker, market_currency)
 else:
     st.title(stock_title)
-st.caption("資料來源：Yahoo Finance 與 Google News RSS；僅供研究，不構成投資建議。")
+st.caption("資料來源：Yahoo Finance、Google News RSS。台股備援使用 FinMind 與證交所／櫃買中心資料。")
 summary_slot = st.container()
 timeframe = st.session_state.get("selected_timeframe", "日線")
 if section in ("個股總覽", "量價診斷"):
@@ -1112,18 +1149,32 @@ if not df.empty and not missing_statements:
     st.session_state[financials_key] = df
 previous_financials = st.session_state.get(financials_key)
 if (df.empty or missing_statements) and previous_financials is not None:
+    restored = False
     if df.empty:
         df = previous_financials
+        restored = True
     else:
-        annual = previous_financials["季度"].eq("全年平均")
-        restore = annual if "年報" in missing_statements else ~annual
-        df = pd.concat([previous_financials.loc[restore], df], ignore_index=True)
-        df = df.drop_duplicates(subset=["年份", "季度"], keep="first").sort_values(["年份", "季度"])
-    st.warning("Yahoo Finance 暫未回傳完整財報，缺少的報表已用本次工作階段上次成功取得的資料補上。")
+        if previous_financials.attrs.get("financial_sources") == df.attrs.get("financial_sources"):
+            attrs = df.attrs.copy()
+            annual = previous_financials["季度"].eq("全年平均")
+            restore = annual if "年報" in missing_statements else ~annual
+            df = pd.concat([previous_financials.loc[restore], df], ignore_index=True)
+            df = df.drop_duplicates(subset=["年份", "季度"], keep="first").sort_values(["年份", "季度"])
+            df.attrs = attrs
+            restored = True
+    if restored:
+        st.warning("資料來源暫未回傳完整財報，缺少的報表已用本次工作階段上次成功取得的資料補上。")
+    elif section in ("個股總覽", "財報分析"):
+        st.warning(f"目前缺少{'、'.join(missing_statements)}，畫面顯示已取得的報表。")
 elif df.empty:
     st.warning("Yahoo Finance 暫未回傳財報。可從側欄重新取得資料。")
 elif missing_statements and section in ("個股總覽", "財報分析"):
     st.warning(f"Yahoo Finance 暫未回傳{'、'.join(missing_statements)}。目前顯示已取得的報表。")
+financial_source = df.attrs.get("financial_sources", {}).get(ticker, "Yahoo Finance")
+if financial_source == "FinMind":
+    financial_currency = taiwan_data.TAIWAN_CURRENCY
+    if section in ("個股總覽", "財報分析"):
+        st.caption("目前台股財報由 FinMind 備援提供，金額以新台幣（TWD）顯示。")
 if not financial_currency and section in ("個股總覽", "財報分析"):
     st.caption("Yahoo Finance 暫未提供財報幣別。股價幣別與公司財報幣別分開顯示。")
 
@@ -1154,8 +1205,12 @@ if "新聞抓取失敗類別" not in sentiment:
     cached_sentiment.clear()
     sentiment = cached_sentiment(name, ticker)
 automatic_price = positive_number(sentiment["現價"])
+valuation_from_close = False
 if automatic_price is None and (quote := cached_intraday_quote(ticker)) is not None:
     automatic_price = quote[0]
+if automatic_price is None and (quote := cached_taiwan_close(ticker)) is not None:
+    automatic_price = quote[0]
+    valuation_from_close = True
 valuation_key = f"valuation_inputs_{ticker}"
 conditions_key = f"diagnosis_conditions_{ticker}"
 diagnosis_conditions = st.session_state.get(conditions_key, {})
@@ -1163,7 +1218,7 @@ manual_price, manual_pe = st.session_state.get(valuation_key, (None, None))
 valuation_price = manual_price if manual_price is not None else automatic_price
 valuation_pe = manual_pe if manual_pe is not None else automatic_pe
 valuation = evaluate_valuation(valuation_price, valuation_pe, fair_pe)
-valuation_price_label = "手動估值股價" if manual_price is not None else "現價"
+valuation_price_label = "手動估值股價" if manual_price is not None else "最近收盤" if valuation_from_close else "現價"
 price_volume = cached_price_volume(ticker, timeframe)
 if "swing" not in price_volume:
     # Streamlit 可能仍持有修改前的模組或快取，重新載入後再取一次。
@@ -1180,10 +1235,10 @@ if section == "個股總覽":
         money_card(kpi1, "單季營收", fmt(record.get("單季營收(億)"), " 億"), financial_currency)
         kpi2.metric("毛利率", fmt(record.get("毛利率(%)"), "%"), help=TOOLTIPS["gross"])
         kpi3.metric("綜合情緒", "—" if sentiment["綜合情緒分"] is None else f"{sentiment['綜合情緒分']:.1f}／100", sentiment["判讀標籤"], help=TOOLTIPS["sentiment"])
-        money_card(kpi4, "公司市值", format_market_cap(market_cap, ""), market_currency)
+        money_card(kpi4, "公司市值（估算）" if cap_is_estimated else "公司市值", format_market_cap(market_cap, ""), market_currency)
 
 if section in ("個股總覽", "財報分析") and not df.empty and missing_financials:
-    st.warning(f"Yahoo Finance 的 {selected_year} 年 {selected_period} 財報缺少{'、'.join(missing_financials)}。可切換到其他期間查看。")
+    st.warning(f"{financial_source} 的 {selected_year} 年 {selected_period} 財報缺少{'、'.join(missing_financials)}。可切換到其他期間查看。")
 
 
 if section == "財報分析":
@@ -1313,7 +1368,7 @@ if section == "個股總覽":
     else:
         st.caption("預設採用最新可得的調整後收盤價及目前本益比估算。合理本益比基準可在側欄調整。")
     price_col, fair_col, deviation_col = st.columns(3)
-    money_card(price_col, valuation_price_label if manual_price is not None else "目前股價", fmt(valuation_price), market_currency)
+    money_card(price_col, "目前股價" if valuation_price_label == "現價" else valuation_price_label, fmt(valuation_price), market_currency)
     money_card(fair_col, "估算合理價", fmt(valuation["合理股價"]), market_currency)
     deviation_col.metric("高/低估幅度（%）", fmt(valuation["估值偏離度(%)"], "%"), help=TOOLTIPS["valuation"])
     st.write(valuation["高低估狀態"])
@@ -1338,6 +1393,8 @@ if section in ("個股總覽", "量價診斷"):
     if section == "個股總覽":
         st.markdown("#### 量價診斷")
     st.caption(f"目前週期：{timeframe}")
+    if price_volume.get("價格來源"):
+        st.warning(f"目前使用{price_volume['價格來源']}。除權息、分割或減資可能造成跳空，請留意量價及高低點判讀。")
     st.caption("漲跌幅比較最新一期與前一期收盤價；量能倍數＝最新成交量 ÷ 包含當期的五期平均成交量。最新週線或月線可能尚未收盤，量價及判讀會變動。")
     change_col, cumulative_col, volume_col = st.columns(3)
     change_col.metric("單期漲跌幅", fmt(price_volume["single_pct"], "%"))
