@@ -439,6 +439,7 @@ def show_event_study():
     is_industry = scope == "全球產業"
     today = pd.Timestamp.now(tz="Asia/Taipei").date()
     feedback_key = f"event_feedback_{scope}"
+    diagnostics_key = f"event_gemini_diagnostics_{scope}"
     manual_dates_key = f"event_manual_dates_{scope}"
     with st.sidebar.expander("語意解析設定"):
         manual_key = st.text_input("Gemini API Key（備用）", type="password", key="event_gemini_api_key",
@@ -475,6 +476,7 @@ def show_event_study():
     if submitted:
         st.session_state.pop("event_study_result", None)
         st.session_state.pop(feedback_key, None)
+        st.session_state.pop(diagnostics_key, None)
         try:
             typed_dates = event_query.explicit_dates(question)
             if typed_dates and not st.session_state.get(manual_dates_key):
@@ -501,7 +503,9 @@ def show_event_study():
                     aliases = {name.upper(): code for name, code in names.items()}
                     selected_tickers = tuple(cached_resolve_study_company(term, aliases) for term in terms)
             with st.spinner("正在理解問句…"):
-                intent = event_query.request_intent(question, selected_tickers, api_key)
+                intent, model, diagnostics = event_query.request_intent(question, selected_tickers, api_key)
+                if diagnostics:
+                    st.session_state[diagnostics_key] = model, diagnostics
                 query = event_query.validate_intent(intent, question, selected_tickers, today)
             with st.spinner("正在核對事件日期並計算報酬…"):
                 result = run_event_study(query)
@@ -511,6 +515,9 @@ def show_event_study():
                     "找到候選事件，但行情不足以覆蓋完整窗口。可查看下方排除原因。"
                     if not result[1].empty else "目前找不到符合這組條件的歷史事件紀錄。"
                 )
+        except event_query.GeminiRequestError as error:
+            st.session_state[feedback_key] = str(error)
+            st.session_state[diagnostics_key] = None, error.details
         except ValueError as error:
             st.session_state[feedback_key] = str(error)
         except Exception:
@@ -525,6 +532,7 @@ def show_event_study():
         if manual_submitted:
             st.session_state.pop("event_study_result", None)
             st.session_state.pop(feedback_key, None)
+            st.session_state.pop(diagnostics_key, None)
             try:
                 symbols = tuple(re.split(r"[,，、;；\s]+", manual_tickers.strip()))
                 query = event_query.manual_query(symbols, manual_dates, manual_after_hours, today)
@@ -544,6 +552,13 @@ def show_event_study():
         st.markdown("目前未取得可回測的歷史事件。可在上方輸入已知日期，或參考以下問法。")
         for category, example in event_query.EVENT_EXAMPLES.items():
             st.markdown(f"- **{category}**　{example}")
+    if diagnostic_result := st.session_state.get(diagnostics_key):
+        model, diagnostics = diagnostic_result
+        with st.expander("查看詳細 API 錯誤訊息"):
+            if model:
+                st.caption(f"已由備援模型 {model} 完成語意解析。")
+            for detail in diagnostics:
+                st.code(detail, language="text")
     study_result = st.session_state.get("event_study_result")
     if study_result is None or len(study_result) != 4 or study_result[0] != scope:
         return
