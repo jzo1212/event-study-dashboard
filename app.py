@@ -84,6 +84,8 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 .st-key-event_search [data-testid="stColumn"]:first-child { flex: 1 1 0; min-width: 0; }
 .st-key-event_search [data-testid="stColumn"]:last-child { flex: 0 0 6rem; width: 6rem; min-width: 0; }
 .st-key-event_search [data-testid="stTextInputRootElement"] { background: transparent; border: none; }
+.st-key-event_search [data-testid="InputInstructions"] > span:first-child:not(:only-child) { display: none; }
+.st-key-event_search [data-testid="InputInstructions"] > span:last-child::before { content: none; }
 .st-key-event_search button { border-radius: 2rem; white-space: nowrap; }
 
 </style>""", unsafe_allow_html=True)
