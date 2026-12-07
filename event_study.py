@@ -38,6 +38,7 @@ REGION_LABELS = dict(zip(
 ))
 GLOBAL_ALIASES = {
     "TSMC": "2330.TW", "台積電": "2330.TW", "聯發科": "2454.TW", "廣達": "2382.TW",
+    "元太": "8069.TWO", "元太科技": "8069.TWO",
     "輝達": "NVDA", "英偉達": "NVDA", "蘋果": "AAPL",
     "微軟": "MSFT", "特斯拉": "TSLA", "亞馬遜": "AMZN", "谷歌": "GOOGL",
     "騰訊": "0700.HK", "阿里巴巴": "9988.HK", "豐田": "7203.T",
@@ -64,6 +65,10 @@ FED_CHANGES = (
 YAHOO_SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9-]{0,15}(?:\.[A-Z][A-Z0-9]{0,5})?")
 ESTIMATION_WINDOW = (-120, -11)
 EVENT_WINDOW = (-5, 10)
+
+
+def current_research_date() -> date:
+    return pd.Timestamp.now(tz="Asia/Taipei").date()
 
 
 @dataclass(frozen=True)
@@ -150,6 +155,20 @@ def localize_event(event: Event, timezone: str | None, market_close: time | None
     return replace(event, day=local.date(), after_close=after_close)
 
 
+def market_trigger_events(ticker: str, history: pd.DataFrame, start: date) -> list[Event]:
+    """Date each candidate at signal-market close, before any outcome is measured."""
+    if "Close" not in history:
+        return []
+    timezone = history.attrs.get("timezone")
+    close_time = history.attrs.get("regular_close")
+    source = f"https://finance.yahoo.com/quote/{ticker}/history/"
+    return [
+        Event(day.date(), f"{ticker} 行情觸發", True, source,
+              pd.Timestamp(datetime.combine(day.date(), close_time), tz=timezone) if timezone and close_time else None)
+        for day in history.index[history["Close"].notna()] if day.date() >= start
+    ]
+
+
 def filter_market_events(
     events: list[Event], conditions: tuple[MarketCondition, ...], histories: dict[str, pd.DataFrame],
 ) -> tuple[list[Event], pd.DataFrame]:
@@ -225,6 +244,10 @@ def load_daily_history(ticker: str, start: date) -> pd.DataFrame:
 
 
 def market_benchmark(ticker: str, exchange: str | None) -> str | None:
+    if ticker == "^GSPC":
+        return "RSP"
+    if ticker in {"^IXIC", "^NDX", "^DJI"}:
+        return "^GSPC"
     if ticker.endswith(".TW"):
         return MARKET_BENCHMARKS["TW"]
     if "." in ticker:

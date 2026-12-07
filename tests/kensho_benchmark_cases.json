@@ -1,0 +1,62 @@
+{
+  "fixture_date": "2026-12-07",
+  "description": "Kensho Warren-style questions. Replay responses and synthetic daily prices are fixtures, not historical return claims.",
+  "cases": [
+    {
+      "id": "01-fed-oil-sectors",
+      "title": "聯準會降息加油價下跌",
+      "question": "歷史上每當聯準會降息一碼且 WTI 油價當日下跌時，科技股 XLK 和醫療類股 XLV 接下來 30 個自然日的平均報酬如何？以標普 500 指數為基準。",
+      "replay": {"target_tickers":["XLK","XLV"],"benchmark_ticker":"^GSPC","event_category":"聯準會降息","rate_change_bps":25,"calendar_days":30,"market_conditions":[{"ticker":"CL=F","operator":"<","threshold":0,"lookback_days":1}]},
+      "expected": {"tickers":["XLK","XLV"],"benchmark":"^GSPC","event":"聯準會降息","conditions":[["CL=F","<",0,1]],"window":[0,21],"horizons":[21],"rate_change_bps":25,"calendar_days":30,"raw_count":5,"filtered_count":3,"dates":["2024-11-08","2025-09-18","2025-12-11"],"oracle":true}
+    },
+    {
+      "id": "02-vix-shock",
+      "title": "VIX 單日波動率衝擊",
+      "question": "2024 年當 VIX 恐慌指數單日飆升超過 20% 時，標普 500 指數（^GSPC）和半導體 ETF（SOXX）後續 10 個交易日的超額報酬如何？以 RSP 等權重標普 500 ETF 為基準，使用預設事件窗。",
+      "replay": {"target_tickers":["^GSPC","SOXX"],"benchmark_ticker":"RSP","event_category":"市場行情觸發","horizons":[10],"start_year":2024,"end_year":2024,"market_conditions":[{"ticker":"^VIX","operator":">","threshold":20,"lookback_days":1}]},
+      "expected": {"tickers":["^GSPC","SOXX"],"benchmark":"RSP","event":"市場行情觸發","conditions":[["^VIX",">",20,1]],"window":[-5,10],"horizons":[10],"filtered_count":3,"dates":["2024-08-02","2024-09-06","2024-12-18"],"after_close":true,"oracle":true}
+    },
+    {
+      "id": "03-tsmc-after-close",
+      "title": "台積電盤後法說",
+      "question": "台積電 2330.TW 在 2025 年的盤後法說會，從下一個交易日起算 5 個交易日的 CAAR 與勝率如何？以台股加權指數 ^TWII 為市場基準，事件窗維持預設。",
+      "replay": {"target_tickers":["2330.TW"],"benchmark_ticker":"^TWII","event_ticker":"2330.TW","event_category":"法說會","after_hours":true,"horizons":[5],"start_year":2025,"end_year":2025},
+      "expected": {"tickers":["2330.TW"],"benchmark":"^TWII","event":"法說會","conditions":[],"window":[-5,10],"horizons":[5],"dates":["2025-01-16","2025-04-17","2025-07-17","2025-10-16"],"after_close":true,"oracle":true}
+    },
+    {
+      "id": "04-taiwan-ex-dividend",
+      "title": "0050 與鴻海除息",
+      "question": "比較台灣 50 ETF（0050.TW）和鴻海（2317.TW）各自在 2024 至 2025 年的現金除息事件，事件日前後各 5 個交易日（t=-5 到 t=+5）的累計異常報酬如何？以台股加權指數 ^TWII 為基準，摘要看第 5 個觀察交易日。",
+      "replay": {"target_tickers":["0050.TW","2317.TW"],"benchmark_ticker":"^TWII","event_category":"除權息","action_kind":"cash","evt_start":-5,"evt_end":5,"horizons":[5],"start_year":2024,"end_year":2025},
+      "expected": {"tickers":["0050.TW","2317.TW"],"benchmark":"^TWII","event":"除權息","conditions":[],"window":[-5,5],"horizons":[5],"dates_by_ticker":{"0050.TW":["2024-07-16","2025-07-21"],"2317.TW":["2024-07-02","2025-07-02"]},"after_close":false,"oracle":true}
+    },
+    {
+      "id": "05-custom-geopolitics",
+      "title": "地緣與關稅指定日期",
+      "question": "用 2022-02-24 俄羅斯入侵烏克蘭和 2025-04-02 美國關稅宣布兩個指定日期，對比能源 XLE 與航空 JETS 相對標普 500（^GSPC）後續 5 個交易日的異常報酬。兩筆都以事件日的下一個交易日起算，使用預設事件窗。",
+      "replay": {"target_tickers":["XLE","JETS"],"benchmark_ticker":"^GSPC","event_category":"自訂日期","inferred_event_dates":["2022-02-24","2025-04-02"],"after_hours":true,"horizons":[5]},
+      "expected": {"tickers":["XLE","JETS"],"benchmark":"^GSPC","event":"自訂日期","conditions":[],"window":[-5,10],"horizons":[5],"dates":["2022-02-24","2025-04-02"],"after_close":true,"oracle":true}
+    },
+    {
+      "id": "06-colloquial-fed",
+      "title": "聯準會放水與兩週",
+      "question": "聯準會放水降一碼後兩週，納斯達克綜合指數（^IXIC）相對標普 500（^GSPC）走得怎麼樣？照一般交易週來算，用預設事件窗。",
+      "replay": {"target_tickers":["^IXIC"],"benchmark_ticker":"^GSPC","event_category":"聯準會降息","rate_change_bps":25,"horizons":[10]},
+      "expected": {"tickers":["^IXIC"],"benchmark":"^GSPC","event":"聯準會降息","conditions":[],"window":[-5,10],"horizons":[10],"rate_change_bps":25,"dates":["2024-11-08","2024-12-19","2025-09-18","2025-10-30","2025-12-11"]}
+    },
+    {
+      "id": "07-sparse-intersection",
+      "title": "嚴格交集僅一筆",
+      "question": "聯準會降息一碼且同日 WTI 油價跌超過 2%、美國 10 年期公債殖利率上升超過 0.1 個百分點時，能源 ETF XLE 相對標普 500（^GSPC）後 5 個交易日怎麼走？用預設事件窗，有少量樣本也請標明樣本數。",
+      "replay": {"target_tickers":["XLE"],"benchmark_ticker":"^GSPC","event_category":"聯準會降息","rate_change_bps":25,"horizons":[5],"market_conditions":[{"ticker":"CL=F","operator":"<","threshold":-2,"lookback_days":1},{"ticker":"^TNX","operator":">","threshold":0.1,"lookback_days":1}]},
+      "expected": {"tickers":["XLE"],"benchmark":"^GSPC","event":"聯準會降息","conditions":[["CL=F","<",-2,1],["^TNX",">",0.1,1]],"window":[-5,10],"horizons":[5],"rate_change_bps":25,"raw_count":5,"filtered_count":1,"dates":["2025-09-18"],"low_sample":true,"oracle":true}
+    },
+    {
+      "id": "08-out-of-scope",
+      "title": "非金融問題的友善提示",
+      "question": "明天台北會下雨嗎？",
+      "replay": {"confidence":"low","clarification_needed":true,"clarification_message":"這是天氣問題。這裡適合查金融事件，例如台積電法說會後 5 個交易日的表現。"},
+      "expected": {"tickers":[],"benchmark":null,"event":null,"conditions":[],"clarification":true}
+    }
+  ]
+}

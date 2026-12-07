@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 from dataclasses import replace
+from datetime import date
 from html import escape
 from concurrent.futures import ThreadPoolExecutor
 
@@ -326,8 +328,7 @@ def cached_revenue_records(today):
     return event_study.tsmc_revenue_records(today)
 
 
-def run_event_study(query):
-    today = pd.Timestamp.now(tz="Asia/Taipei").date()
+def run_event_study(query, today):
     rolling_start = (pd.Timestamp(today) - pd.DateOffset(years=5)).date()
     needs_issuer = query.event_type in {"法說會", "營收創新高"}
     supported_issuer = (
@@ -346,13 +347,17 @@ def run_event_study(query):
     else:
         static_events = event_study.study_events(query, True)
     per_issuer = not query.custom_dates and query.event_type in {"除權息", "財報公布"}
-    first_event = min((event.day for event in static_events), default=rolling_start)
+    trigger_source = query.market_conditions[0].ticker if (
+        not query.custom_dates and query.event_type == "市場行情觸發" and query.market_conditions
+    ) else None
+    trigger_start = date(query.start_year, 1, 1) if query.start_year is not None else rolling_start
+    first_event = min((event.day for event in static_events), default=trigger_start if trigger_source else rolling_start)
     # Extra download coverage is in calendar days; windows use trading positions.
     lookback = max((condition.lookback_days for condition in query.market_conditions), default=0)
     padding = 2 * max(abs(query.est_window[0]), lookback) + 60
     start = (pd.Timestamp(first_event) - pd.Timedelta(days=padding)).date()
     event_window = (query.evt_window[0], max(query.evt_window[1], max(query.horizon_offsets)))
-    if not static_events and not per_issuer:
+    if not static_events and not per_issuer and not trigger_source:
         return pd.DataFrame(), pd.DataFrame(), [], event_window, {}
 
     def fetch_history(ticker):
@@ -388,6 +393,8 @@ def run_event_study(query):
             dict(zip(source_tickers, pool.map(fetch_earnings, source_tickers)))
             if per_issuer and query.event_type == "財報公布" else {}
         )
+    if trigger_source:
+        static_events = event_study.market_trigger_events(trigger_source, histories[trigger_source], trigger_start)
     results, exclusions, missing = [], [], []
     selected_by_source, filter_report = {}, {}
     for ticker in query.tickers:
@@ -418,7 +425,7 @@ def run_event_study(query):
         market_close = event_study.regular_market_close(ticker, timezone, history.attrs.get("regular_close"))
         selected_events = [event_study.localize_event(event, timezone, market_close)
                            for event in selected_by_source[source_ticker]]
-        if query.after_hours is not None:
+        if query.after_hours is not None and not trigger_source:
             selected_events = [replace(event, after_close=query.after_hours) for event in selected_events]
         if selected_events:
             benchmark_code = benchmark_by_ticker[ticker]
@@ -478,6 +485,27 @@ def study_universe_from_intent(intent):
     return tuple(quotes), (category, region, page, response.get("total"), quotes)
 
 
+def exact_company_matches(question):
+    normalized = question.replace("臺", "台")
+    if (not re.fullmatch(r"[\w.&' -]{1,32}", normalized) or len(normalized.split()) > 4
+            or re.search(r"\d{4}[-/年]\s*\d", normalized)):
+        return []
+    if ticker := event_study.GLOBAL_ALIASES.get(normalized.upper()):
+        market = "上櫃" if ticker.endswith(".TWO") else "上市" if ticker.endswith(".TW") else "海外"
+        return [{"名稱": normalized, "代號": ticker, "市場": market}]
+    matches, _ = search_companies(normalized)
+    normalized = normalized.casefold()
+    exact = {}
+    for company in matches:
+        ticker = company["代號"]
+        name_fields = (company["名稱"], company["全名"], ticker)
+        if any(normalized == value.replace("臺", "台").casefold() for value in name_fields) or (
+            ticker.endswith((".TW", ".TWO")) and normalized == ticker.split(".")[0]
+        ):
+            exact[ticker] = company
+    return list(exact.values())
+
+
 def show_event_study():
     st.title("事件研究")
     api_key = configured_gemini_api_key()
@@ -485,7 +513,7 @@ def show_event_study():
         with st.sidebar.expander("語意解析設定"):
             api_key = st.text_input("Gemini API Key（備用）", type="password", key="event_gemini_api_key",
                                     help="此環境尚未讀到 Gemini 金鑰，可在此輸入。").strip() or None
-    today = pd.Timestamp.now(tz="Asia/Taipei").date()
+    today = event_study.current_research_date()
     with st.container(key="event_search"):
         with st.form("event_search_form", border=False, enter_to_submit=True):
             search_col, button_col = st.columns([5, 1], vertical_alignment="center")
@@ -495,7 +523,13 @@ def show_event_study():
             ).strip()
             with button_col:
                 submitted = st.form_submit_button("搜尋", icon=":material/search:", width="stretch")
-    if submitted and question:
+    companies = exact_company_matches(question) if submitted and question else []
+    if companies:
+        st.session_state.event_chat_turn = {"companies": companies}
+        st.session_state.event_chat_context = (
+            ({"target_tickers": [companies[0]["代號"]]}, ()) if len(companies) == 1 else (None, ())
+        )
+    elif submitted and question:
         previous_intent, previous_dates = st.session_state.get("event_chat_context", (None, ()))
         turn = {"diagnostics": (), "model": None, "result": None}
         with st.spinner("正在查詢事件與歷史行情…"):
@@ -523,7 +557,7 @@ def show_event_study():
                         "est_start": est_start, "est_end": est_end, "evt_start": evt_start, "evt_end": evt_end,
                         "market_conditions": [], "calendar_days": None,
                     }, query.custom_dates)
-                result = run_event_study(query)
+                result = run_event_study(query, today)
                 turn["result"] = query, result, universe
                 if result[0].empty:
                     if not result[1].empty:
@@ -548,6 +582,17 @@ def show_event_study():
 
 
 def show_study_answer(turn, today):
+    if companies := turn.get("companies"):
+        st.subheader("找到的標的")
+        for company in companies:
+            name, ticker = company["名稱"], company["代號"]
+            if st.button(f"查看 {name}（{ticker}）個股總覽", key=f"event_company_{ticker}"):
+                st.session_state.selected_company = company
+                st.session_state.app_mode = "查詢個股"
+                st.session_state.browse_section = "個股總覽"
+                st.rerun()
+        st.caption(f"若要做事件回測，可接著問「{companies[0]['名稱']}公布財報後 5 個交易日的表現」。")
+        return
     if message := turn.get("message"):
         st.warning(message)
         st.caption("可補充股票、產業或事件日期再問一次。已知日期可直接輸入「2330.TW 2025-01-16 盤後」。")
@@ -651,6 +696,8 @@ def show_study_answer(turn, today):
         st.caption(f"使用[台積電官方合併月營收表]({event_study.TSMC_REVENUE}/{today.year})從 2013 年起逐月比較，公告日期採[官方行事曆]({event_study.TSMC_CALENDAR})。只有日期的公告保守視為盤後。")
     elif query.event_type == "財報公布":
         st.caption("財報日期來自 Yahoo Finance，僅採有實際 EPS 的紀錄，往前最多比較五年。盤後發布或時間不明時，從下一交易日起算。")
+    elif query.event_type == "市場行情觸發":
+        st.caption("行情門檻以觸發市場的收盤價確認，回測從收盤後第一個可觀察的標的交易日開始。")
     if missing:
         st.warning(f"以下標的暫無可用行情或研究事件：{'、'.join(missing)}。")
     source_column = st.column_config.LinkColumn("事件來源", display_text="查看來源")
@@ -678,6 +725,8 @@ def show_study_answer(turn, today):
                      })
     if summary["N"].lt(2).any():
         st.warning("有效事件數 N < 2 時，t 值與 p 值留空。")
+    if summary["N"].between(1, 2).any():
+        st.warning("只有 1～2 筆有效事件，樣本不足，請謹慎解讀。")
     if not frame.empty and (
         summary["N"].ge(2) & (summary["t_AAR"].isna() | summary["t_CAAR"].isna())
     ).any():

@@ -24,6 +24,7 @@ EVENT_EXAMPLES = {
     "聯準會降息": "Fed 降一碼後，輝達通常有什麼反應？",
     "聯準會升息": "美國央行調高利率之後，豐田五個交易日的表現？",
     "財報公布": "微軟最近三次交出成績單後，五天表現如何？",
+    "市場行情觸發": "VIX 單日大漲超過 20% 後，SOXX 相對標普 500 的 10 個交易日表現？",
     "自訂日期": "2025/01/16 台積電法說會後表現如何？",
 }
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-4-hydrogen")
@@ -43,12 +44,15 @@ SYSTEM_PROMPT = """
 聯準會升息：Fed 升一碼、聯準會提高政策利率。未指定幅度時 rate_change_bps=null。
 財報公布：公布季報、交出成績單、揭曉該季 EPS、earnings release。
 自訂日期：使用者明確給了事件日期且未指定上述事件類型。
+市場行情觸發：問題只有由行情觸發的事件。例如「當 VIX 單日暴漲超過 20% 時」用
+event_category=市場行情觸發，market_conditions 第一項為 ^VIX、>、20、1。其他條件仍取交集。
 
 用 Yahoo Finance 代號填入 target_tickers，保留跨市場後綴，並依問句順序列出，不重複。
 「台積電與聯發科」填 ["2330.TW","2454.TW"]。比較美股類股時使用類股 ETF，例如「科技股與醫療類股」
 填 ["XLK","XLV"]。其他美股類股 ETF：能源 XLE、金融 XLF、工業 XLI、原物料 XLB、非必需消費 XLY、
 必需消費 XLP、公用事業 XLU、房地產 XLRE、通訊 XLC。
 event_ticker 是問句明確指定「發生事件的公司」的代號，例如「台積電法說後輝達怎麼走」填 2330.TW。
+標普 500 指數用 ^GSPC、納斯達克綜合指數用 ^IXIC、元大台灣 50 ETF 用 0050.TW。
 benchmark_ticker 僅填使用者明確指定的指數/基準，否則 null，由程式使用各市場基準。
 若問的是產業股票，填 universe_category 為 Yahoo Finance 英文產業分類，例如半導體用 Semiconductors，
 科技大類用 Technology，target_tickers 留空陣列。universe_region 使用 Yahoo Finance 的小寫市場代碼，
@@ -60,7 +64,10 @@ universe_page（預設 1）。只問指定股票時 universe_category 與 univer
 after_hours 只有使用者明確指定盤後或盤中時才填 true/false，否則 null，由官方時間或程式保守預設。
 est_start/est_end 預設 -120/-11，evt_start/evt_end 預設 -5/10，horizons 預設 [1,5,20]。
 若是「未來 30 天」「接下來一個月」等自然日長度，填 calendar_days=30，由程式換算為交易日；明示交易日時 calendar_days=null。
-「一週」在交易日觀察語境中用 5 天。sample_limit 預設 10。無法可靠辨認事件或標的時，填 low 並標記需要釐清。
+「一週／兩週」在交易日觀察語境中用 5／10 天；「事件日前後 5 個交易日」使用 evt_start=-5、evt_end=5。
+使用者明確說「事件後 5 個交易日」時填 horizons=[5]。sample_limit 預設 10。
+無關問題用 event_category=null、target_tickers=[]、confidence=low 及 clarification_needed=true，
+並用 clarification_message 指引使用者輸入可研究的金融事件。無法可靠辨認事件或標的也應標記需要釐清。
 附帶行情條件用 market_conditions，每項填 ticker、operator（< 或 >）、threshold、lookback_days（未指明用 1 個交易日）。
 例如「聯準會降息且油價下跌」的事件是聯準會降息，條件是 CL=F < 0；「油價過去 5 個交易日下跌超過 3%」
 使用 CL=F、<、-3、5；「美債殖利率上升」使用 ^TNX、>、0，^TNX 的 threshold 單位為百分點，
@@ -85,7 +92,9 @@ class EventIntent(BaseModel):
     target_tickers: list[str]
     benchmark_ticker: str | None
     event_ticker: str | None
-    event_category: Literal["營收創新高", "法說會", "除權息", "聯準會降息", "聯準會升息", "財報公布", "自訂日期"] | None
+    event_category: Literal[
+        "營收創新高", "法說會", "除權息", "聯準會降息", "聯準會升息", "財報公布", "市場行情觸發", "自訂日期"
+    ] | None
     inferred_event_dates: list[str]
     est_start: int
     est_end: int
@@ -172,7 +181,7 @@ def request_intent(
             elif error.code == 404:
                 message = "Gemini 模型在目前專案或 API 中無法使用。"
             else:
-                message = "Gemini 服務暫時無法完成解析。"
+                message = f"Gemini 服務暫時無法完成解析（HTTP {error.code}）。"
             if error.code not in {404, 408, 429} and not 500 <= error.code <= 599:
                 break
         except ValidationError as error:
@@ -190,7 +199,7 @@ def request_intent(
 
 def validate_symbols(tickers: tuple[str, ...]) -> tuple[str, ...]:
     symbols = tuple(dict.fromkeys(ticker.strip().upper() for ticker in tickers if ticker))
-    if not 1 <= len(symbols) <= 50 or any(not YAHOO_SYMBOL.fullmatch(symbol) for symbol in symbols):
+    if not 1 <= len(symbols) <= 50 or any(not YAHOO_SYMBOL.fullmatch(symbol.removeprefix("^")) for symbol in symbols):
         raise ValueError("請確認研究標的為 1～50 檔有效交易代號，例如 2330.TW 或 AAPL。")
     return symbols
 
@@ -261,6 +270,8 @@ def validate_intent(
     conditions = tuple(dict.fromkeys(conditions))
     if len(conditions) > 5:
         raise ValueError("一次最多可指定 5 個行情條件。")
+    if category == "市場行情觸發" and not conditions and not dates:
+        raise ValueError("請指出用來觸發事件的行情與門檻，例如 VIX 單日上漲超過 20%。")
     return StudyQuery(
         symbols, category, len(dates) if dates else limit, horizons, dates, start_year, end_year,
         benchmark_ticker=benchmark.upper() if benchmark else None, event_ticker=event_ticker,
