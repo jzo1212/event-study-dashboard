@@ -1,0 +1,12 @@
+beautifulsoup4>=4.15.0
+feedparser
+google-genai>=3.7.0
+httpx2>=2.18.0
+numpy>=2.5.5
+pandas
+plotly
+pydantic>=2.14.4
+requests
+scipy>=1.18.1
+streamlit
+yfinance
