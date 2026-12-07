@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import logging
 import math
 import os
 import re
@@ -21,7 +22,10 @@ import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 import yfinance as yf
 
-from analyzer import analyze_sentiment, calculate_action_ratio, evaluate_valuation, fetch_5yr_financials
+from analyzer import analyze_sentiment, calculate_action_ratio, evaluate_valuation
+
+
+logger = logging.getLogger(__name__)
 
 st.set_page_config(page_title="金融基本面分析儀", page_icon="📈", layout="wide")
 st.markdown("""<style>
@@ -114,9 +118,25 @@ TOOLTIPS = {
 }
 
 
-@st.cache_data(ttl=3600, show_spinner="正在取得五年財報…")
-def cached_financials(tickers: tuple[str, ...]) -> pd.DataFrame:
-    return fetch_5yr_financials(tickers)
+class IncompleteFinancials(Exception):
+    def __init__(self, financials: pd.DataFrame):
+        self.financials = financials
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_complete_financials(ticker: str) -> pd.DataFrame:
+    frame = analyzer.fetch_5yr_financials(ticker, include_market_data=False)
+    if frame.empty or frame.attrs.get("incomplete_statements"):
+        raise IncompleteFinancials(frame)
+    return frame
+
+
+@st.cache_data(ttl=120, show_spinner="正在取得五年財報…")
+def cached_financials(ticker: str) -> pd.DataFrame:
+    try:
+        return cached_complete_financials(ticker)
+    except IncompleteFinancials as error:
+        return error.financials
 
 
 @st.cache_data(ttl=3600, show_spinner="正在彙整新聞與資金情緒…")
@@ -136,7 +156,11 @@ def cached_historical_pe(ticker: str) -> dict:
 
 
 def refresh_stock_data(name: str, ticker: str, timeframe: str) -> None:
-    cached_financials.clear((ticker,))
+    cached_financials.clear(ticker)
+    cached_complete_financials.clear(ticker)
+    cached_market_cap.clear(ticker)
+    cached_historical_pe.clear(ticker)
+    cached_intraday_quote.clear(ticker)
     cached_sentiment.clear(name, ticker)
     cached_price_volume.clear(ticker, timeframe)
 
@@ -156,19 +180,35 @@ def cached_intraday_quote(ticker: str) -> tuple[float, pd.Timestamp] | None:
     return None
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def cached_market_cap(ticker: str) -> tuple[float | None, str, str]:
+@st.cache_data(ttl=120, show_spinner=False)
+def cached_market_cap(ticker: str) -> tuple[float | None, str, str, float | None, float | None]:
     try:
-        info = yf.Ticker(ticker).get_info()
-        value = info.get("marketCap")
-        quote_currency = info.get("currency") or ""
-        financial_currency = info.get("financialCurrency") or ""
-        if isinstance(value, (int, float)) and pd.notna(value) and 0 < value < float("inf"):
-            return value / 100_000_000, quote_currency, financial_currency
-        return None, quote_currency, financial_currency
-    except Exception:
-        pass
-    return None, "", ""
+        stock = yf.Ticker(ticker)
+    except Exception as error:
+        logger.warning("Yahoo Finance %s initialization failed (%s)", ticker, type(error).__name__)
+        return None, "", "", None, None
+    try:
+        info = stock.get_info() or {}
+    except Exception as error:
+        logger.warning("Yahoo Finance %s get_info failed (%s)", ticker, type(error).__name__)
+        info = {}
+    market_cap = positive_number(info.get("marketCap"))
+    quote_currency = info.get("currency") or ""
+    report_currency = info.get("financialCurrency") or ""
+    pe, dividend_yield = analyzer.market_multiples_from_info(info)
+    if not quote_currency:
+        try:
+            quote_currency = stock.fast_info.get("currency") or ""
+        except Exception as error:
+            logger.warning("Yahoo Finance %s quote currency unavailable (%s)", ticker, type(error).__name__)
+    if market_cap is None:
+        try:
+            market_cap = positive_number(stock.fast_info.get("marketCap"))
+        except Exception as error:
+            logger.warning("Yahoo Finance %s fast market cap unavailable (%s)", ticker, type(error).__name__)
+    if not quote_currency and ticker.upper().endswith((".TW", ".TWO")):
+        quote_currency = "TWD"
+    return (market_cap / 100_000_000 if market_cap is not None else None, quote_currency, report_currency, pe, dividend_yield)
 
 
 @st.cache_data(ttl=86400, show_spinner="正在載入上市及上櫃公司名冊…")
@@ -241,9 +281,11 @@ def fmt(value: float | None, suffix: str = "") -> str:
 
 
 def positive_number(value: float | None) -> float | None:
-    if value is None or pd.isna(value) or not math.isfinite(value) or value <= 0:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
-    return float(value)
+    return number if math.isfinite(number) and number > 0 else None
 
 
 @st.dialog("手動輸入診斷條件", width="large")
@@ -998,7 +1040,12 @@ with st.sidebar:
             st.session_state.selected_company = options[selected_match]
     selected_company = st.session_state.get("selected_company", {"名稱": "台積電", "代號": "2330.TW"})
     ticker, name = selected_company["代號"], selected_company["名稱"]
-    market_cap, market_currency, financial_currency = cached_market_cap(ticker)
+    market_cap, market_currency, financial_currency, automatic_pe, dividend_yield = cached_market_cap(ticker)
+    currency_key = f"last_report_currency_{ticker}"
+    if financial_currency:
+        st.session_state[currency_key] = financial_currency
+    else:
+        financial_currency = st.session_state.get(currency_key, "")
     st.markdown("**瀏覽區域**")
     if "browse_section" not in st.session_state:
         st.session_state.browse_section = "個股總覽"
@@ -1036,6 +1083,8 @@ with st.sidebar:
     risk_level = st.selectbox("風險偏好", ["保守型", "穩健型", "積極型"], index=1)
     display_periods = st.selectbox("量價查看範圍", ["最近 5 期", "最近 10 期", "最近 20 期", "最近 60 期", "全部可用資料"], index=2,
                                    help="選擇圖表與近期高點分析使用的 K 棒數量；每期代表所選的日、週或月。")
+    st.button("重新取得資料", on_click=refresh_stock_data,
+              args=(name, ticker, st.session_state.get("selected_timeframe", "日線")))
 
 stock_title = f"📈 {name}（{ticker}）" if name != ticker else f"📈 {ticker}"
 if section in ("個股總覽", "量價診斷"):
@@ -1056,9 +1105,27 @@ if section in ("個股總覽", "量價診斷"):
                                      key=f"period_{section}", label_visibility="collapsed")
             st.session_state.selected_timeframe = timeframe
 
-df = cached_financials((ticker,))
-if df.empty:
-    st.warning("目前無法取得財報。個股診斷會使用其餘可用資料。")
+df = cached_financials(ticker)
+missing_statements = df.attrs.get("incomplete_statements", {}).get(ticker, [])
+financials_key = f"last_financials_{ticker}"
+if not df.empty and not missing_statements:
+    st.session_state[financials_key] = df
+previous_financials = st.session_state.get(financials_key)
+if (df.empty or missing_statements) and previous_financials is not None:
+    if df.empty:
+        df = previous_financials
+    else:
+        annual = previous_financials["季度"].eq("全年平均")
+        restore = annual if "年報" in missing_statements else ~annual
+        df = pd.concat([previous_financials.loc[restore], df], ignore_index=True)
+        df = df.drop_duplicates(subset=["年份", "季度"], keep="first").sort_values(["年份", "季度"])
+    st.warning("Yahoo Finance 暫未回傳完整財報，缺少的報表已用本次工作階段上次成功取得的資料補上。")
+elif df.empty:
+    st.warning("Yahoo Finance 暫未回傳財報。可從側欄重新取得資料。")
+elif missing_statements and section in ("個股總覽", "財報分析"):
+    st.warning(f"Yahoo Finance 暫未回傳{'、'.join(missing_statements)}。目前顯示已取得的報表。")
+if not financial_currency and section in ("個股總覽", "財報分析"):
+    st.caption("Yahoo Finance 暫未提供財報幣別。股價幣別與公司財報幣別分開顯示。")
 
 years = sorted(df["年份"].unique().tolist(), reverse=True) or [None]
 period_options = ["Q1", "Q2", "Q3", "Q4", "全年平均"]
@@ -1089,7 +1156,6 @@ if "新聞抓取失敗類別" not in sentiment:
 automatic_price = positive_number(sentiment["現價"])
 if automatic_price is None and (quote := cached_intraday_quote(ticker)) is not None:
     automatic_price = quote[0]
-automatic_pe = positive_number(df["本益比"].iloc[0]) if not df.empty else None
 valuation_key = f"valuation_inputs_{ticker}"
 conditions_key = f"diagnosis_conditions_{ticker}"
 diagnosis_conditions = st.session_state.get(conditions_key, {})
@@ -1143,6 +1209,7 @@ if section == "財報分析":
         table_data["綜合情緒分"] = sentiment["綜合情緒分"]
         table_data["現價"] = valuation_price
         table_data["本益比"] = valuation_pe
+        table_data["殖利率(%)"] = dividend_yield
         table_data["估算合理價"] = valuation["合理股價"]
         table_data["估值偏離(%)"] = valuation["估值偏離度(%)"]
         table_data["高低估狀態"] = valuation["高低估狀態"]
@@ -1232,8 +1299,6 @@ if section == "個股總覽":
         buy_col.caption(f"試算投入金額 {fmt(action['buy_amount'])}（{market_currency or '幣別未提供'}）")
     if action["potential_score"] is not None:
         st.progress(int(action["potential_score"]))
-    if df.empty or sentiment["綜合情緒分"] is None or valuation["合理股價"] is None or price_volume["vol_ratio"] is None:
-        st.button("重新取得資料", on_click=refresh_stock_data, args=(name, ticker, timeframe))
     st.caption(action["ratio_reason"])
     if st.button("手動輸入診斷條件"):
         show_valuation_inputs(name, ticker, market_currency, automatic_price, automatic_pe, fair_pe)

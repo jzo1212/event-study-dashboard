@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 import math
 from urllib.parse import quote_plus
 
@@ -11,6 +12,7 @@ import requests
 import yfinance as yf
 
 
+logger = logging.getLogger(__name__)
 FINANCIAL_COLUMNS = [
     "代號", "年份", "季度", "單季營收(億)", "毛利率(%)", "營業利益率(%)", "本益比", "殖利率(%)",
 ]
@@ -352,9 +354,9 @@ def _statement_value(statement: pd.DataFrame, names: list[str], period: pd.Times
         return None
     for name in names:
         if name in statement.index:
-            value = statement.loc[name, period]
-            if pd.notna(value):
-                return float(value)
+            value = _bounded_number(statement.loc[name, period])
+            if value is not None:
+                return value
     return None
 
 
@@ -364,13 +366,15 @@ def _ratio(numerator: float | None, denominator: float | None) -> float | None:
     return numerator / denominator * 100
 
 
+def market_multiples_from_info(info: dict) -> tuple[float | None, float | None]:
+    pe = _bounded_number(info.get("trailingPE"), 0) or _bounded_number(info.get("forwardPE"), 0) or None
+    dividend = _bounded_number(info.get("dividendYield"), 0)
+    return pe, dividend * 100 if dividend is not None else None
+
+
 def _market_multiples(stock: yf.Ticker) -> tuple[float | None, float | None]:
     try:
-        info = stock.get_info()
-        pe = info.get("trailingPE") or info.get("forwardPE")
-        dividend = info.get("dividendYield")
-        return (float(pe) if pe is not None else None,
-                float(dividend) * 100 if dividend is not None else None)
+        return market_multiples_from_info(stock.get_info() or {})
     except Exception:
         return None, None
 
@@ -393,7 +397,26 @@ def _period_row(ticker: str, statement: pd.DataFrame, period: pd.Timestamp, pe: 
     }
 
 
-def fetch_5yr_financials(tickers: list[str] | tuple[str, ...] | str) -> pd.DataFrame:
+def _financial_rows(stock, ticker, attribute, min_year, pe, dividend_yield, label=None):
+    try:
+        statement = getattr(stock, attribute)
+        if statement is None or statement.empty:
+            return []
+        rows = []
+        for period in statement.columns:
+            period = pd.to_datetime(period, errors="coerce")
+            if pd.isna(period) or period.year < min_year:
+                continue
+            row = _period_row(ticker, statement, period, pe, dividend_yield, label)
+            if any(row[column] is not None for column in FINANCIAL_COLUMNS[3:6]):
+                rows.append(row)
+        return rows
+    except Exception as error:
+        logger.warning("Yahoo Finance %s %s failed (%s)", ticker, attribute, type(error).__name__)
+        return []
+
+
+def fetch_5yr_financials(tickers: list[str] | tuple[str, ...] | str, *, include_market_data: bool = True) -> pd.DataFrame:
     """取得代號近五年季報資料及每年的全年平均。
 
     Yahoo 不保證每支股票都有完整季報；函式會保留可取得資料，並以年報補足
@@ -406,50 +429,43 @@ def fetch_5yr_financials(tickers: list[str] | tuple[str, ...] | str) -> pd.DataF
 
     min_year = datetime.now().year - 4
     rows: list[dict] = []
+    incomplete = {}
     for ticker in dict.fromkeys(str(x).strip().upper() for x in tickers if str(x).strip()):
         try:
             stock = yf.Ticker(ticker)
-            quarterly = stock.quarterly_financials
-            annual = stock.financials
-            pe, dividend_yield = _market_multiples(stock)
-            ticker_rows: list[dict] = []
-            if quarterly is not None and not quarterly.empty:
-                for period in quarterly.columns:
-                    period = pd.Timestamp(period)
-                    if period.year >= min_year:
-                        ticker_rows.append(_period_row(ticker, quarterly, period, pe, dividend_yield))
-
-            present_years = {row["年份"] for row in ticker_rows}
-            if annual is not None and not annual.empty:
-                for period in annual.columns:
-                    period = pd.Timestamp(period)
-                    if period.year >= min_year and period.year not in present_years:
-                        # 只有年報時，年營收除以四呈現為單季平均，並清楚標為全年平均。
-                        row = _period_row(ticker, annual, period, pe, dividend_yield, "全年平均")
-                        if row["單季營收(億)"] is not None:
-                            row["單季營收(億)"] /= 4
-                        ticker_rows.append(row)
-
-            quarterly_rows = [row for row in ticker_rows if row["季度"].startswith("Q")]
-            for year in sorted({row["年份"] for row in quarterly_rows}):
-                values = [row for row in quarterly_rows if row["年份"] == year]
-                average = {"代號": ticker, "年份": year, "季度": "全年平均"}
-                for col in ["單季營收(億)", "毛利率(%)", "營業利益率(%)"]:
-                    series = pd.Series([row[col] for row in values], dtype="float64").dropna()
-                    average[col] = series.mean() if not series.empty else None
-                average["本益比"], average["殖利率(%)"] = pe, dividend_yield
-                ticker_rows.append(average)
-            rows.extend(ticker_rows)
-        except Exception:
-            # 單一股票故障不影響其他代號或 UI；空表由呼叫端提示。
+        except Exception as error:
+            logger.warning("Yahoo Finance %s initialization failed (%s)", ticker, type(error).__name__)
+            incomplete[ticker] = ["季報", "年報"]
             continue
+        pe, dividend_yield = _market_multiples(stock) if include_market_data else (None, None)
+        quarterly = _financial_rows(stock, ticker, "quarterly_financials", min_year, pe, dividend_yield)
+        annual = _financial_rows(stock, ticker, "financials", min_year, pe, dividend_yield, "全年平均")
+        missing = [label for label, values in (("季報", quarterly), ("年報", annual)) if not values]
+        if missing:
+            incomplete[ticker] = missing
+        rows.extend(quarterly)
+        yearly = {row["年份"]: row for row in annual}
+        for row in annual:
+            # 用已公布的年報營收計算平均單季營收。
+            if row["單季營收(億)"] is not None:
+                row["單季營收(億)"] /= 4
+        for year in sorted({row["年份"] for row in quarterly}):
+            if year in yearly:
+                continue
+            values = [row for row in quarterly if row["年份"] == year]
+            average = {"代號": ticker, "年份": year, "季度": "全年平均", "本益比": pe, "殖利率(%)": dividend_yield}
+            for col in FINANCIAL_COLUMNS[3:6]:
+                available = [row[col] for row in values if row[col] is not None]
+                average[col] = sum(available) / len(available) if available else None
+            yearly[year] = average
+        rows.extend(yearly.values())
 
     result = pd.DataFrame(rows, columns=FINANCIAL_COLUMNS)
-    if result.empty:
-        return result
     order = {"Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4, "全年平均": 5}
     result["_order"] = result["季度"].map(order).fillna(99)
-    return result.sort_values(["代號", "年份", "_order"]).drop(columns="_order").reset_index(drop=True)
+    result = result.sort_values(["代號", "年份", "_order"]).drop(columns="_order").reset_index(drop=True)
+    result.attrs["incomplete_statements"] = incomplete
+    return result
 
 
 def analyze_sentiment(name: str, ticker: str) -> dict:
