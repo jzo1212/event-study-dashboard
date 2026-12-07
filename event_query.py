@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 import json
+import math
 import re
 from typing import Literal
 import unicodedata
@@ -13,7 +14,7 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from event_study import ESTIMATION_WINDOW, EVENT_WINDOW, GLOBAL_ALIASES, StudyQuery, YAHOO_SYMBOL
+from event_study import ESTIMATION_WINDOW, EVENT_WINDOW, GLOBAL_ALIASES, MarketCondition, StudyQuery, YAHOO_SYMBOL
 
 
 EVENT_EXAMPLES = {
@@ -43,12 +44,14 @@ SYSTEM_PROMPT = """
 財報公布：公布季報、交出成績單、揭曉該季 EPS、earnings release。
 自訂日期：使用者明確給了事件日期且未指定上述事件類型。
 
-用 Yahoo Finance 代號辨識研究股票並保留跨市場後綴；多股票使用 target_ticker（第一檔）以及 additional_tickers，
-不重複。event_ticker 是問句明確指定「發生事件的公司」時所用的代號，
-例如「台積電法說後輝達怎麼走」的 event_ticker 是 2330.TW，target_ticker 是 NVDA。
+用 Yahoo Finance 代號填入 target_tickers，保留跨市場後綴，並依問句順序列出，不重複。
+「台積電與聯發科」填 ["2330.TW","2454.TW"]。比較美股類股時使用類股 ETF，例如「科技股與醫療類股」
+填 ["XLK","XLV"]。其他美股類股 ETF：能源 XLE、金融 XLF、工業 XLI、原物料 XLB、非必需消費 XLY、
+必需消費 XLP、公用事業 XLU、房地產 XLRE、通訊 XLC。
+event_ticker 是問句明確指定「發生事件的公司」的代號，例如「台積電法說後輝達怎麼走」填 2330.TW。
 benchmark_ticker 僅填使用者明確指定的指數/基準，否則 null，由程式使用各市場基準。
 若問的是產業股票，填 universe_category 為 Yahoo Finance 英文產業分類，例如半導體用 Semiconductors，
-科技大類用 Technology，target_ticker 與 additional_tickers 留空。universe_region 使用 Yahoo Finance 的小寫市場代碼，
+科技大類用 Technology，target_tickers 留空陣列。universe_region 使用 Yahoo Finance 的小寫市場代碼，
 如台灣 tw、日本 jp、美國 us、香港 hk。未指定市場使用 null（全球）。依問句填 universe_size（未指定預設 10），
 universe_page（預設 1）。只問指定股票時 universe_category 與 universe_region 為 null。
 若本句是明確追問，例如「那 20 天呢？」或「改查日本」，從上一輪有效查詢沿用其餘條件。獨立的新問題不用舊條件。
@@ -56,17 +59,30 @@ universe_page（預設 1）。只問指定股票時 universe_category 與 univer
 若問「前十次法說」或給的是資料查詢年份區間，inferred_event_dates 應是空陣列；年份範圍使用 start_year/end_year。
 after_hours 只有使用者明確指定盤後或盤中時才填 true/false，否則 null，由官方時間或程式保守預設。
 est_start/est_end 預設 -120/-11，evt_start/evt_end 預設 -5/10，horizons 預設 [1,5,20]。
+若是「未來 30 天」「接下來一個月」等自然日長度，填 calendar_days=30，由程式換算為交易日；明示交易日時 calendar_days=null。
 「一週」在交易日觀察語境中用 5 天。sample_limit 預設 10。無法可靠辨認事件或標的時，填 low 並標記需要釐清。
-同時要求多種事件或未支援的條件（如股價門檻、其他央行、營收僅創年度新高），列於 unsupported_conditions。
+附帶行情條件用 market_conditions，每項填 ticker、operator（< 或 >）、threshold、lookback_days（未指明用 1 個交易日）。
+例如「聯準會降息且油價下跌」的事件是聯準會降息，條件是 CL=F < 0；「油價過去 5 個交易日下跌超過 3%」
+使用 CL=F、<、-3、5；「美債殖利率上升」使用 ^TNX、>、0，^TNX 的 threshold 單位為百分點，
+其他條件以百分比表達，例如 2% 填 2。所有附帶條件須一起符合，無條件時填空陣列。
+或（OR）、股價絕對水準門檻、其他央行、同時要求多種基礎事件等未支援條件列於 unsupported_conditions。
 clarification_message 用繁體中文簡潔描述缺什麼資訊。
 """.strip()
+
+
+class MarketConditionIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    ticker: str
+    operator: Literal["<", ">"]
+    threshold: float
+    lookback_days: int
 
 
 class EventIntent(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    target_ticker: str | None
-    additional_tickers: list[str]
+    target_tickers: list[str]
     benchmark_ticker: str | None
     event_ticker: str | None
     event_category: Literal["營收創新高", "法說會", "除權息", "聯準會降息", "聯準會升息", "財報公布", "自訂日期"] | None
@@ -90,6 +106,8 @@ class EventIntent(BaseModel):
     universe_region: str | None
     universe_size: int
     universe_page: int
+    market_conditions: list[MarketConditionIntent] | None
+    calendar_days: int | None
 
 
 def explicit_dates(text: str) -> tuple[date, ...]:
@@ -188,7 +206,7 @@ def validate_intent(
     category = intent["event_category"]
     if category not in EVENT_EXAMPLES:
         raise ValueError("還無法判斷事件類型。")
-    symbols = validate_symbols(selected or (intent["target_ticker"], *intent["additional_tickers"]))
+    symbols = validate_symbols(selected or tuple(intent["target_tickers"]))
     try:
         dates = tuple(sorted({date.fromisoformat(day) for day in intent["inferred_event_dates"]}))
     except ValueError:
@@ -202,10 +220,16 @@ def validate_intent(
 
     estimate = intent["est_start"], intent["est_end"]
     event = intent["evt_start"], intent["evt_end"]
+    horizons = tuple(sorted(set(intent["horizons"])))
+    calendar_days = intent["calendar_days"]
+    if calendar_days is not None:
+        if not 1 <= calendar_days <= 84:
+            raise ValueError("自然日觀察期間請輸入 1～84 天。")
+        trading_days = max(1, round(calendar_days * 5 / 7))
+        event, horizons = (0, trading_days), (trading_days,)
     if not (-500 <= estimate[0] <= estimate[1] - 2 and
             estimate[1] < event[0] <= 0 <= event[1] <= 60 and event[0] >= -60):
         raise ValueError("估計窗須完全早於事件窗並有至少三日，事件窗須包含 t=0。")
-    horizons = tuple(sorted(set(intent["horizons"])))
     if not horizons or horizons[0] < 1 or horizons[-1] > 60:
         raise ValueError("請指定 1～60 個交易日的觀察期間。")
     limit = intent["sample_limit"]
@@ -225,11 +249,24 @@ def validate_intent(
     rate_change = intent["rate_change_bps"]
     if rate_change is not None and not 1 <= rate_change <= 1000:
         raise ValueError("利率變動幅度應為有效的整數基點。")
+    conditions = []
+    for item in intent["market_conditions"] or []:
+        ticker = item["ticker"].strip().upper()
+        base_symbol = re.sub(r"=[FX]$", "", ticker.removeprefix("^"))
+        if not YAHOO_SYMBOL.fullmatch(base_symbol):
+            raise ValueError(f"無法辨認行情條件代號「{ticker}」。")
+        if not (1 <= item["lookback_days"] <= 60 and math.isfinite(item["threshold"])):
+            raise ValueError("行情條件需要有效門檻及 1～60 個交易日的觀察期間。")
+        conditions.append(MarketCondition(ticker, item["operator"], item["threshold"], item["lookback_days"]))
+    conditions = tuple(dict.fromkeys(conditions))
+    if len(conditions) > 5:
+        raise ValueError("一次最多可指定 5 個行情條件。")
     return StudyQuery(
         symbols, category, len(dates) if dates else limit, horizons, dates, start_year, end_year,
         benchmark_ticker=benchmark.upper() if benchmark else None, event_ticker=event_ticker,
         est_window=estimate, evt_window=event, after_hours=intent["after_hours"],
         rate_change_bps=rate_change, action_kind=intent["action_kind"],
+        market_conditions=conditions, calendar_days=calendar_days,
     )
 
 

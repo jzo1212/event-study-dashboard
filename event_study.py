@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time
 from numbers import Real
+from typing import Literal
 import re
 
 import numpy as np
@@ -75,6 +76,24 @@ class Event:
 
 
 @dataclass(frozen=True)
+class MarketCondition:
+    ticker: str
+    operator: Literal["<", ">"]
+    threshold: float
+    lookback_days: int
+
+    @property
+    def unit(self) -> str:
+        return "百分點" if self.ticker == "^TNX" else "%"
+
+    @property
+    def label(self) -> str:
+        instrument = {"CL=F": "WTI 原油期貨（CL=F）", "^TNX": "美國 10 年期公債殖利率（^TNX）"}
+        return (f"{instrument.get(self.ticker, self.ticker)} {self.lookback_days} 交易日變動 "
+                f"{self.operator} {self.threshold:g} {self.unit}")
+
+
+@dataclass(frozen=True)
 class StudyQuery:
     tickers: tuple[str, ...]
     event_type: str
@@ -90,6 +109,12 @@ class StudyQuery:
     after_hours: bool | None = None
     rate_change_bps: int | None = None
     action_kind: str | None = None
+    market_conditions: tuple[MarketCondition, ...] = ()
+    calendar_days: int | None = None
+
+    @property
+    def horizon_offsets(self) -> dict[int, int]:
+        return {day if self.calendar_days is not None else day - 1: day for day in self.horizons}
 
 
 def study_events(query: StudyQuery, after_close: bool) -> list[Event]:
@@ -125,6 +150,56 @@ def localize_event(event: Event, timezone: str | None, market_close: time | None
     return replace(event, day=local.date(), after_close=after_close)
 
 
+def filter_market_events(
+    events: list[Event], conditions: tuple[MarketCondition, ...], histories: dict[str, pd.DataFrame],
+) -> tuple[list[Event], pd.DataFrame]:
+    """Intersect market conditions using only closes at or before each observation cutoff."""
+    if not conditions:
+        return events, pd.DataFrame()
+    series = {}
+    for condition in conditions:
+        history = histories[condition.ticker]
+        closes = pd.to_numeric(history.get("Close", pd.Series(dtype=float)), errors="coerce").sort_index()
+        series[condition.ticker] = (closes, history.attrs.get("timezone"), history.attrs.get("regular_close"))
+
+    passed_events, records = [], []
+    for event in events:
+        record = {"事件日期": event.day, "事件": event.title, "符合條件": True}
+        for condition in conditions:
+            closes, timezone, close_time = series[condition.ticker]
+            cutoff = localize_event(event, timezone, close_time)
+            # A date-only event uses the same-day close when available. For timed
+            # events, use the prior session if the market had not closed yet.
+            cutoff_side = "right" if event.timestamp is None or (
+                timezone and close_time is not None and cutoff.after_close
+            ) else "left"
+            day = pd.Timestamp(cutoff.day)
+            end = closes.index.searchsorted(day, side=cutoff_side) - 1 if not closes.empty else -1
+            start = end - condition.lookback_days
+            observed_day = closes.index[end] if end >= 0 else None
+            change = np.nan
+            if start >= 0 and (day - observed_day).days <= 7:
+                before, after = closes.iloc[[start, end]]
+                if np.isfinite([before, after]).all():
+                    if condition.ticker == "^TNX":
+                        change = float(after - before)
+                    elif before > 0:
+                        change = float((after - before) * 100 / before)
+            matches = np.isfinite(change) and not np.isclose(
+                change, condition.threshold, rtol=1e-12, atol=1e-12,
+            ) and (
+                change < condition.threshold if condition.operator == "<" else change > condition.threshold
+            )
+            record[f"{condition.label}｜行情日"] = observed_day.date() if observed_day is not None else None
+            record[f"{condition.label}｜觀測值"] = change
+            if not matches:
+                record["符合條件"] = False
+        if record["符合條件"]:
+            passed_events.append(event)
+        records.append(record)
+    return passed_events, pd.DataFrame(records)
+
+
 def load_daily_history(ticker: str, start: date) -> pd.DataFrame:
     asset = yf.Ticker(ticker)
     history = asset.history(start=start.isoformat(), interval="1d", auto_adjust=False,
@@ -154,7 +229,7 @@ def market_benchmark(ticker: str, exchange: str | None) -> str | None:
         return MARKET_BENCHMARKS["TW"]
     if "." in ticker:
         return MARKET_BENCHMARKS.get(ticker.rsplit(".", 1)[1])
-    if exchange in {"NMS", "NGM", "NCM", "NYQ", "ASE", "PCX", "BTS", "OQX", "PNK", "OQB"}:
+    if exchange in {"NMS", "NGM", "NCM", "NYQ", "ASE", "PCX", "ARC", "BTS", "OQX", "PNK", "OQB"}:
         return MARKET_BENCHMARKS["US"]
     return None
 

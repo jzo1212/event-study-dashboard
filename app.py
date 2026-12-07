@@ -340,11 +340,13 @@ def run_event_study(query):
         static_events = event_study.study_events(query, True)
     per_issuer = not query.custom_dates and query.event_type in {"除權息", "財報公布"}
     first_event = min((event.day for event in static_events), default=rolling_start)
-    # Extra download coverage is in calendar days; windows are sliced by trading position.
-    start = (pd.Timestamp(first_event) - pd.Timedelta(days=2 * abs(query.est_window[0]) + 60)).date()
-    event_window = (query.evt_window[0], max(query.evt_window[1], max(query.horizons) - 1))
+    # Extra download coverage is in calendar days; windows use trading positions.
+    lookback = max((condition.lookback_days for condition in query.market_conditions), default=0)
+    padding = 2 * max(abs(query.est_window[0]), lookback) + 60
+    start = (pd.Timestamp(first_event) - pd.Timedelta(days=padding)).date()
+    event_window = (query.evt_window[0], max(query.evt_window[1], max(query.horizon_offsets)))
     if not static_events and not per_issuer:
-        return pd.DataFrame(), pd.DataFrame(), [], event_window
+        return pd.DataFrame(), pd.DataFrame(), [], event_window, {}
 
     def fetch_history(ticker):
         try:
@@ -356,13 +358,16 @@ def run_event_study(query):
         source_tickers = tuple(dict.fromkeys(
             (*query.tickers, query.event_ticker) if per_issuer and query.event_ticker else query.tickers
         ))
-        histories = dict(zip(source_tickers, pool.map(fetch_history, source_tickers)))
+        history_tickers = tuple(dict.fromkeys((*source_tickers, *(item.ticker for item in query.market_conditions))))
+        histories = dict(zip(history_tickers, pool.map(fetch_history, history_tickers)))
         benchmark_by_ticker = {
             ticker: query.benchmark_ticker or event_study.market_benchmark(ticker, histories[ticker].attrs.get("exchange"))
             for ticker in query.tickers
         }
         indices = sorted(set(benchmark_by_ticker.values()) - {None})
-        benchmarks = dict(zip(indices, pool.map(fetch_history, indices)))
+        other_indices = [ticker for ticker in indices if ticker not in histories]
+        benchmarks = {ticker: histories[ticker] for ticker in indices if ticker in histories}
+        benchmarks.update(zip(other_indices, pool.map(fetch_history, other_indices)))
         def fetch_earnings(ticker):
             history = histories[ticker]
             if history.empty:
@@ -377,33 +382,37 @@ def run_event_study(query):
             if per_issuer and query.event_type == "財報公布" else {}
         )
     results, exclusions, missing = [], [], []
+    selected_by_source, filter_report = {}, {}
     for ticker in query.tickers:
         history = histories[ticker]
-        if history.empty:
+        source_ticker = (query.event_ticker or ticker) if per_issuer else None
+        if source_ticker not in selected_by_source:
+            if per_issuer and query.event_type == "除權息":
+                events = event_study.corporate_action_events(source_ticker, histories[source_ticker], query.action_kind)
+            elif per_issuer:
+                events = earnings_by_ticker[source_ticker] or []
+            else:
+                events = static_events
+            eligible = [
+                event for event in events if event.day <= today
+                and (not per_issuer or event.day >= rolling_start)
+                and (query.custom_dates or query.start_year is None or event.day.year >= query.start_year)
+                and (query.custom_dates or query.end_year is None or event.day.year <= query.end_year)
+            ]
+            eligible.sort(key=lambda event: event.day, reverse=True)
+            matched, audit = event_study.filter_market_events(eligible, query.market_conditions, histories)
+            selected_by_source[source_ticker] = matched[:query.sample_limit]
+            if query.market_conditions:
+                filter_report[source_ticker] = len(eligible), len(matched), len(selected_by_source[source_ticker]), audit
+        if history.empty or (per_issuer and query.event_type == "財報公布" and not earnings_by_ticker[source_ticker]):
             missing.append(ticker)
             continue
-        source_ticker = query.event_ticker or ticker
-        if per_issuer and query.event_type == "除權息":
-            events = event_study.corporate_action_events(source_ticker, histories[source_ticker], query.action_kind)
-        elif per_issuer and query.event_type == "財報公布":
-            events = earnings_by_ticker[source_ticker]
-            if not events:
-                missing.append(ticker)
-                continue
-        else:
-            events = static_events
         timezone = history.attrs.get("timezone")
         market_close = event_study.regular_market_close(ticker, timezone, history.attrs.get("regular_close"))
-        events = [event_study.localize_event(event, timezone, market_close) for event in events]
+        selected_events = [event_study.localize_event(event, timezone, market_close)
+                           for event in selected_by_source[source_ticker]]
         if query.after_hours is not None:
-            events = [replace(event, after_close=query.after_hours) for event in events]
-        eligible = [
-            event for event in events if event.day <= today
-            and (not per_issuer or event.day >= rolling_start)
-            and (query.custom_dates or query.start_year is None or event.day.year >= query.start_year)
-            and (query.custom_dates or query.end_year is None or event.day.year <= query.end_year)
-        ]
-        selected_events = sorted(eligible, key=lambda event: event.day, reverse=True)[:query.sample_limit]
+            selected_events = [replace(event, after_close=query.after_hours) for event in selected_events]
         if selected_events:
             benchmark_code = benchmark_by_ticker[ticker]
             benchmark_history = benchmarks.get(benchmark_code, pd.DataFrame())
@@ -420,7 +429,7 @@ def run_event_study(query):
     return (
         pd.concat(results, ignore_index=True) if results else pd.DataFrame(),
         pd.concat(exclusions, ignore_index=True) if exclusions else pd.DataFrame(),
-        missing, event_window,
+        missing, event_window, filter_report,
     )
 
 
@@ -502,19 +511,22 @@ def show_event_study():
                     est_start, est_end = query.est_window
                     evt_start, evt_end = query.evt_window
                     st.session_state.event_chat_context = ({
-                        "target_ticker": query.tickers[0], "additional_tickers": query.tickers[1:],
+                        "target_tickers": query.tickers,
                         "event_category": query.event_type, "after_hours": query.after_hours,
                         "inferred_event_dates": [day.isoformat() for day in query.custom_dates],
                         "horizons": query.horizons, "sample_limit": query.sample_limit,
                         "est_start": est_start, "est_end": est_end, "evt_start": evt_start, "evt_end": evt_end,
+                        "market_conditions": [], "calendar_days": None,
                     }, query.custom_dates)
                 result = run_event_study(query)
                 turn["result"] = query, result, universe
                 if result[0].empty:
-                    turn["message"] = (
-                        "找到候選事件，但行情不足以覆蓋完整窗口。可查看下方排除原因。"
-                        if not result[1].empty else "目前找不到符合這個問題的歷史事件紀錄。"
-                    )
+                    if not result[1].empty:
+                        turn["message"] = "找到候選事件，但行情不足以覆蓋完整窗口。可查看下方排除原因。"
+                    elif any(original and not matched for original, matched, _, _ in result[4].values()):
+                        turn["message"] = "目前沒有通過行情條件的事件可供回測。"
+                    else:
+                        turn["message"] = "目前找不到符合這個問題的歷史事件紀錄。"
             except event_query.GeminiRequestError as error:
                 turn.update(message=str(error), diagnostics=error.details)
             except ValueError as error:
@@ -545,7 +557,8 @@ def show_study_answer(turn, today):
                 st.code(detail, language="text")
     if turn["result"] is None:
         return
-    query, (frame, excluded, missing, event_window), universe = turn["result"]
+    query, (frame, excluded, missing, event_window, *filter_data), universe = turn["result"]
+    filter_report = filter_data[0] if filter_data else {}
     if universe:
         category, region, page, total, quotes = universe
         market = event_study.REGION_LABELS.get(region, region.upper()) if region else "全球"
@@ -556,6 +569,41 @@ def show_study_answer(turn, today):
             st.dataframe(pd.DataFrame(quotes.items(), columns=["代號", "公司"]), hide_index=True)
     else:
         st.subheader(f"{query.event_type} · {'、'.join(query.tickers)}")
+    if query.calendar_days is not None or query.market_conditions:
+        with st.expander("查詢解析與行情篩選", expanded=True):
+            if query.calendar_days is not None:
+                days = query.horizons[0]
+                st.write(
+                    f"**{query.calendar_days} 個自然日 ≈ {days} 個交易日**。"
+                    f"按每週 5 個交易日換算並四捨五入，回測窗口為 t=0 至 t=+{days}，不逐一扣除交易所假日。"
+                )
+            if query.market_conditions:
+                st.write("；".join(item.label for item in query.market_conditions))
+                st.caption(
+                    "所有條件取交集。使用條件標的的收盤價，假日往前找最近交易日。"
+                    "有事件時間時只使用當時已收盤的行情；只有日期時可使用同日收盤，適合事後研究。"
+                )
+                if not filter_report:
+                    st.write("原始事件 0 次 → 符合條件 0 次")
+                for source, (original, matched, selected, audit) in filter_report.items():
+                    st.write(f"**{source or '共用事件'}**｜原始事件 **{original}** 次 → "
+                             f"符合條件 **{matched}** 次 → 納入回測候選 **{selected}** 次")
+                    if not audit.empty:
+                        matched_dates = audit.loc[audit["符合條件"]]
+                        if not matched_dates.empty:
+                            st.dataframe(matched_dates.drop(columns="符合條件"), hide_index=True)
+                        value_columns = [column for column in audit if column.endswith("｜觀測值")]
+                        unavailable = audit[value_columns].isna().any(axis=1).sum()
+                        if unavailable:
+                            st.caption(f"有 {unavailable} 次事件因條件行情缺失或區間不足而排除。")
+        if any(not report[3].empty for report in filter_report.values()):
+            with st.expander("查看全部條件篩選明細"):
+                for source, (_, _, _, audit) in filter_report.items():
+                    if not audit.empty:
+                        st.caption(source or "共用事件")
+                        st.dataframe(audit, hide_index=True)
+
+    ends = pd.DataFrame()
     if not frame.empty:
         post_event = frame.loc[frame["相對交易日"].ge(0)].sort_values("相對交易日").copy()
         group_keys = [post_event["代號"], post_event["有效事件日 (t=0)"]]
@@ -563,26 +611,22 @@ def show_study_answer(turn, today):
         for daily, cumulative in column_names.items():
             post_event[cumulative] = ((1 + post_event[daily] / 100).groupby(group_keys).cumprod() - 1) * 100
         post_event["事件日後 CAR (%)"] = post_event["AR (%)"].groupby(group_keys).cumsum()
-        ends = post_event.loc[post_event["相對交易日"].isin([n - 1 for n in query.horizons])]
-        ends = ends.assign(觀察交易日=ends["相對交易日"] + 1)
-        answer = ends.groupby("觀察交易日").agg(
-            樣本數=("代號", "size"),
-            個股平均累計=("個股累計 (%)", "mean"),
-            大盤平均累計=("大盤累計 (%)", "mean"),
-            平均累計異常報酬=("事件日後 CAR (%)", "mean"),
-            異常報酬為正比例=("事件日後 CAR (%)", lambda values: values.gt(0).mean() * 100),
-        )
-        for day, row in answer.iterrows():
-            st.write(
-                f"**第 {day} 個交易日**｜{int(row['樣本數'])} 個樣本的個股平均累計報酬 "
-                f"**{row['個股平均累計']:+.2f}%**，同期大盤平均 {row['大盤平均累計']:+.2f}%。"
-                f"平均累計異常報酬 {row['平均累計異常報酬']:+.2f}%，其中 {row['異常報酬為正比例']:.0f}% 為正。"
+        ends = post_event.loc[post_event["相對交易日"].isin(query.horizon_offsets)]
+        ends = ends.assign(觀察交易日=ends["相對交易日"].map(query.horizon_offsets))
+        if len(query.tickers) == 1:
+            answer = ends.groupby("觀察交易日").agg(
+                樣本數=("代號", "size"),
+                個股平均累計=("個股累計 (%)", "mean"),
+                大盤平均累計=("大盤累計 (%)", "mean"),
+                平均累計異常報酬=("事件日後 CAR (%)", "mean"),
+                異常報酬為正比例=("事件日後 CAR (%)", lambda values: values.gt(0).mean() * 100),
             )
-        if frame["代號"].nunique() > 1:
-            by_ticker = ends.groupby(["觀察交易日", "代號"])[
-                ["個股累計 (%)", "大盤累計 (%)", "事件日後 CAR (%)"]
-            ].mean().reset_index().sort_values(["觀察交易日", "事件日後 CAR (%)"], ascending=[True, False])
-            st.dataframe(by_ticker, hide_index=True)
+            for day, row in answer.iterrows():
+                st.write(
+                    f"**第 {day} 個交易日**｜{int(row['樣本數'])} 個樣本的個股平均累計報酬 "
+                    f"**{row['個股平均累計']:+.2f}%**，同期大盤平均 {row['大盤平均累計']:+.2f}%。"
+                    f"平均累計異常報酬 {row['平均累計異常報酬']:+.2f}%，其中 {row['異常報酬為正比例']:.0f}% 為正。"
+                )
 
     est_start, est_end = query.est_window
     evt_start, evt_end = event_window
@@ -609,7 +653,24 @@ def show_study_answer(turn, today):
         with st.expander(f"查看排除的 {len(excluded)} 筆事件"):
             st.dataframe(excluded, hide_index=True, column_config={"事件來源": source_column})
 
-    summary = event_study.summarize_returns(frame, event_window)
+    groups = {} if frame.empty else dict(tuple(frame.groupby("代號")))
+    summary = pd.concat([
+        event_study.summarize_returns(groups.get(ticker, pd.DataFrame()), event_window).assign(代號=ticker)
+        for ticker in query.tickers
+    ], ignore_index=True)
+    if not frame.empty:
+        endpoint_columns = ["代號", "相對交易日", "N", "CAAR (%)", "t_CAAR", "p_CAAR", "Win Rate CAR (%)"]
+        endpoints = summary.loc[summary["相對交易日"].isin(query.horizon_offsets), endpoint_columns]
+        raw_ends = ends.groupby(["代號", "相對交易日"])[["個股累計 (%)", "大盤累計 (%)"]].mean().reset_index()
+        endpoints = endpoints.merge(raw_ends, on=["代號", "相對交易日"], how="left")
+        endpoints.insert(1, "觀察交易日", endpoints["相對交易日"].map(query.horizon_offsets))
+        st.markdown("**期末比較**")
+        st.dataframe(endpoints.sort_values(["觀察交易日", "CAAR (%)"], ascending=[True, False]), hide_index=True,
+                     column_config={
+                         "CAAR (%)": st.column_config.NumberColumn("CAAR (%)", format="%.2f%%"),
+                         "p_CAAR": st.column_config.NumberColumn("p_CAAR", format="%.4g"),
+                         "Win Rate CAR (%)": st.column_config.NumberColumn("CAR 勝率 (%)", format="%.1f%%"),
+                     })
     if summary["N"].lt(2).any():
         st.warning("有效事件數 N < 2 時，t 值與 p 值留空。")
     if not frame.empty and (
@@ -618,17 +679,17 @@ def show_study_answer(turn, today):
         st.info("樣本報酬沒有變異時，對應的 t 值與 p 值留空。")
     st.caption(
         f"AR 是實際報酬減去 OLS 正常報酬。CAR 從 t={evt_start} 累加至當日。"
-        "N 計算股票－事件樣本，兩種勝率分別以 AR > 0 與 CAR > 0 計算。"
+        "N 按標的計算有效事件數。個股與大盤實際累計報酬從 t=0 起算；勝率以 AR > 0 與 CAR > 0 計算。"
         "雙尾 t 檢定使用樣本標準差；同日或重疊事件可能相關，p 值未做群聚或多重比較校正。"
     )
     if not frame.empty:
-        figure = px.line(summary, x="相對交易日", y=["AAR (%)", "CAAR (%)"], markers=True,
-                         labels={"value": "異常報酬 (%)", "variable": "指標"})
+        figure = px.line(summary, x="相對交易日", y="CAAR (%)", color="代號",
+                         hover_data=["N"], markers=True)
         figure.add_vline(x=0, line_dash="dot")
         st.plotly_chart(figure, width="stretch")
     stat_formats = {
         name: st.column_config.NumberColumn(name, format="%.4g" if name.startswith("p_") else "%.3f")
-        for name in summary if name not in {"相對交易日", "N"}
+        for name in summary if name not in {"代號", "相對交易日", "N"}
     }
     with st.expander("統計與逐筆事件明細"):
         st.dataframe(summary, hide_index=True, column_config=stat_formats)
